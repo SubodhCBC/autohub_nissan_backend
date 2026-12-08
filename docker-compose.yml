@@ -1,0 +1,44 @@
+# Development and CI services only. Production uses Azure Database for PostgreSQL
+# Flexible Server and Azure Blob Storage over private endpoints.
+#
+#   docker compose up -d                     # Azurite only (local dev uses a Neon branch)
+#   docker compose --profile postgres up -d  # + throwaway Postgres (CI, offline work)
+#
+# Ports are bound to 127.0.0.1 so nothing is exposed to the local network.
+# The Postgres password comes from LOCAL_POSTGRES_PASSWORD — never hardcoded. It
+# is only needed with the `postgres` profile; without it the Postgres image
+# refuses to initialise, so an empty password can never be used.
+
+name: autohub-backend
+
+services:
+  postgres:
+    image: postgres:17-alpine # same major version as Neon / Azure Flexible Server target
+    profiles: [postgres]
+    environment:
+      POSTGRES_DB: autohub
+      POSTGRES_USER: autohub_owner
+      POSTGRES_PASSWORD: ${LOCAL_POSTGRES_PASSWORD:-}
+    ports:
+      - '127.0.0.1:15432:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U autohub_owner -d autohub']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  azurite:
+    # Azure Storage emulator. Uses Microsoft's publicly documented development
+    # account key, so `UseDevelopmentStorage=true` is not a secret.
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    command: azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --skipApiVersionCheck
+    ports:
+      - '127.0.0.1:10000:10000'
+    volumes:
+      - azurite-data:/data
+
+volumes:
+  postgres-data:
+  azurite-data:

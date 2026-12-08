@@ -1,0 +1,26 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Generated Prisma client (regenerated on `npm install` and `npm run build`)
+src/generated/
+
+# Environment & secrets — never commit real values. Only .env.example is tracked.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Logs & OS / editor noise
+logs/
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

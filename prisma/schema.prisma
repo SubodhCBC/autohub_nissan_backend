@@ -1,0 +1,303 @@
+// AutoHub — Dealer Order Platform
+//
+// Security model (see prisma/migrations/*_security_rls):
+//   * Every tenant-bearing table has Row-Level Security ENABLED and FORCED.
+//   * The app connects as `autohub_app` (no BYPASSRLS, owns nothing) and sets
+//     `app.user_id`, `app.role`, `app.dealer_id` per transaction.
+//   * `audit_logs` is append-only (no UPDATE/DELETE grant + blocking trigger).
+//   * Secrets are never stored in plaintext: passwords are argon2id + pepper,
+//     tokens/OTPs/recovery codes are HMAC-SHA256, MFA secrets are AES-256-GCM.
+
+generator client {
+  provider               = "prisma-client"
+  output                 = "../src/generated/prisma"
+  runtime                = "nodejs"
+  moduleFormat           = "esm"
+  generatedFileExtension = "ts"
+  importFileExtension    = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+/// Roles from USER_ROLES.md. Permissions per role live in code (src/modules/authorization).
+enum UserRole {
+  DEALER_APPLICANT
+  DEALER_USER
+  DEALER_ADMIN
+  AUTOHUB_ADMIN
+  NISSAN_JAPAN
+  READONLY_AUDITOR
+}
+
+enum UserStatus {
+  /// Created by an administrator; the user sets a password via the activation (OTP) flow.
+  PENDING_ACTIVATION
+  ACTIVE
+  SUSPENDED
+}
+
+enum DealerStatus {
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  RETURNED_FOR_INFO
+  SUSPENDED
+}
+
+model Dealer {
+  id         String       @id @default(uuid(7)) @db.Uuid
+  dealerCode String       @unique @map("dealer_code") @db.VarChar(32)
+  legalName  String       @map("legal_name") @db.VarChar(200)
+  status     DealerStatus @default(PENDING_APPROVAL)
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  users User[]
+  files StoredFile[]
+
+  @@map("dealers")
+}
+
+model User {
+  id                String     @id @default(uuid(7)) @db.Uuid
+  /// Always stored trimmed + lower-cased (normalised in the application).
+  email             String     @unique @db.VarChar(254)
+  fullName          String     @map("full_name") @db.VarChar(120)
+  role              UserRole
+  status            UserStatus @default(PENDING_ACTIVATION)
+  dealerId          String?    @map("dealer_id") @db.Uuid
+  /// argon2id(password, pepper). NULL until the account is activated.
+  passwordHash      String?    @map("password_hash") @db.VarChar(255)
+  passwordChangedAt DateTime?  @map("password_changed_at") @db.Timestamptz(3)
+  failedLoginCount  Int        @default(0) @map("failed_login_count")
+  lockedUntil       DateTime?  @map("locked_until") @db.Timestamptz(3)
+  /// When TOTP was confirmed. Lives here (not on mfa_factors) so a user's MFA
+  /// status is readable without exposing the secret-bearing table.
+  mfaEnabledAt      DateTime?  @map("mfa_enabled_at") @db.Timestamptz(3)
+  lastLoginAt       DateTime?  @map("last_login_at") @db.Timestamptz(3)
+  createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  dealer        Dealer?           @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  mfaFactor     MfaFactor?
+  recoveryCodes MfaRecoveryCode[]
+  sessions      Session[]
+  challenges    AuthChallenge[]
+  files         StoredFile[]
+
+  @@index([dealerId])
+  @@map("users")
+}
+
+/// One TOTP factor per user. Enrolment is pending until users.mfa_enabled_at is set.
+/// Readable only by the SYSTEM scope (authentication flows).
+model MfaFactor {
+  userId           String    @id @map("user_id") @db.Uuid
+  /// AES-256-GCM ciphertext of the base32 TOTP secret, bound to user_id as AAD.
+  secretCiphertext String    @map("secret_ciphertext") @db.VarChar(512)
+  /// Last accepted RFC 6238 time step — a code can never be replayed.
+  lastUsedTimeStep Int?      @map("last_used_time_step")
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("mfa_factors")
+}
+
+model MfaRecoveryCode {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  /// HMAC-SHA256 of the code — single use.
+  codeHash  String    @unique @map("code_hash") @db.Char(64)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("mfa_recovery_codes")
+}
+
+// ---------------------------------------------------------------------------
+// Sessions & short-lived challenges
+// ---------------------------------------------------------------------------
+
+/// A signed-in device. Access tokens carry its id (`sid`) and are rejected
+/// as soon as the session is revoked — logout takes effect immediately.
+model Session {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  userId       String    @map("user_id") @db.Uuid
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastActiveAt DateTime  @default(now()) @map("last_active_at") @db.Timestamptz(3)
+  /// Absolute expiry; idle expiry is derived from last_active_at.
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz(3)
+  revokedReason String?  @map("revoked_reason") @db.VarChar(64)
+  ipAddress    String?   @map("ip_address") @db.VarChar(45)
+  userAgent    String?   @map("user_agent") @db.VarChar(256)
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshTokens RefreshToken[]
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+/// Rotating refresh tokens. Presenting an already-consumed token revokes the
+/// whole session (token theft detection).
+model RefreshToken {
+  id         String    @id @default(uuid(7)) @db.Uuid
+  sessionId  String    @map("session_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash") @db.Char(64)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(3)
+  consumedAt DateTime? @map("consumed_at") @db.Timestamptz(3)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+enum ChallengePurpose {
+  /// Password verified; waiting for a TOTP / recovery code.
+  MFA_VERIFY
+  /// Password verified; user must enrol a TOTP factor before a session is issued.
+  MFA_ENROLL
+  /// Emailed 6-digit code for password reset / account activation.
+  PASSWORD_RESET_OTP
+  /// Issued after the OTP is verified; authorises setting a new password.
+  PASSWORD_RESET
+}
+
+model AuthChallenge {
+  id         String           @id @default(uuid(7)) @db.Uuid
+  userId     String           @map("user_id") @db.Uuid
+  purpose    ChallengePurpose
+  /// HMAC of the opaque challenge token (or of the emailed code for OTP challenges).
+  secretHash String           @unique @map("secret_hash") @db.Char(64)
+  attempts   Int              @default(0)
+  expiresAt  DateTime         @map("expires_at") @db.Timestamptz(3)
+  consumedAt DateTime?        @map("consumed_at") @db.Timestamptz(3)
+  createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+  @@index([expiresAt])
+  @@map("auth_challenges")
+}
+
+// ---------------------------------------------------------------------------
+// Audit (append-only)
+// ---------------------------------------------------------------------------
+
+enum AuditOutcome {
+  SUCCESS
+  FAILURE
+  DENIED
+}
+
+model AuditLog {
+  id          String       @id @default(uuid(7)) @db.Uuid
+  occurredAt  DateTime     @default(now()) @map("occurred_at") @db.Timestamptz(3)
+  action      String       @db.VarChar(64)
+  outcome     AuditOutcome
+  actorUserId String?      @map("actor_user_id") @db.Uuid
+  actorRole   UserRole?    @map("actor_role")
+  targetType  String?      @map("target_type") @db.VarChar(64)
+  targetId    String?      @map("target_id") @db.VarChar(64)
+  ipAddress   String?      @map("ip_address") @db.VarChar(45)
+  userAgent   String?      @map("user_agent") @db.VarChar(256)
+  requestId   String?      @map("request_id") @db.VarChar(128)
+  /// Non-sensitive context only — never secrets, tokens or passwords.
+  metadata    Json?
+
+  @@index([occurredAt])
+  @@index([actorUserId])
+  @@index([action])
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+enum FileStatus {
+  /// In the quarantine container, waiting for the malware scan.
+  PENDING_SCAN
+  /// Scanned (or released in local dev-bypass) and in the clean container.
+  CLEAN
+  /// Malware found — never downloadable.
+  INFECTED
+}
+
+model StoredFile {
+  id           String     @id @default(uuid(7)) @db.Uuid
+  ownerUserId  String     @map("owner_user_id") @db.Uuid
+  dealerId     String?    @map("dealer_id") @db.Uuid
+  status       FileStatus @default(PENDING_SCAN)
+  container    String     @db.VarChar(63)
+  blobName     String     @unique @map("blob_name") @db.VarChar(255)
+  /// Sanitised display name. Never used to build storage paths.
+  originalName String     @map("original_name") @db.VarChar(255)
+  contentType  String     @map("content_type") @db.VarChar(100)
+  sizeBytes    Int        @map("size_bytes")
+  /// SHA-256 of the stored (sanitised) bytes, hex.
+  sha256       String     @db.Char(64)
+  scannedAt    DateTime?  @map("scanned_at") @db.Timestamptz(3)
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  owner  User    @relation(fields: [ownerUserId], references: [id], onDelete: Restrict)
+  dealer Dealer? @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+
+  @@index([ownerUserId])
+  @@index([dealerId])
+  @@map("stored_files")
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiting (shared across replicas)
+// ---------------------------------------------------------------------------
+
+model RateLimitBucket {
+  key          String    @id @db.VarChar(200)
+  hits         Int
+  windowEndsAt DateTime  @map("window_ends_at") @db.Timestamptz(3)
+  blockedUntil DateTime? @map("blocked_until") @db.Timestamptz(3)
+
+  @@index([windowEndsAt])
+  @@map("rate_limit_buckets")
+}
+
+// ---------------------------------------------------------------------------
+// Outbound mail (transactional outbox)
+// ---------------------------------------------------------------------------
+
+/// Emails are written here inside the business transaction and delivered by
+/// MailOutboxWorker, so a request never waits on (or fails because of) the
+/// mail provider. The whole message (recipient, subject, body — which may hold
+/// a one-time code) is AES-256-GCM encrypted, bound to the row id.
+model MailOutbox {
+  id                String    @id @db.Uuid
+  payloadCiphertext String    @map("payload_ciphertext")
+  attempts          Int       @default(0)
+  nextAttemptAt     DateTime  @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  sentAt            DateTime? @map("sent_at") @db.Timestamptz(3)
+  /// Set when delivery is abandoned after the maximum number of attempts.
+  failedAt          DateTime? @map("failed_at") @db.Timestamptz(3)
+  /// Provider error class only — never message content.
+  lastError         String?   @map("last_error") @db.VarChar(300)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([nextAttemptAt])
+  @@map("mail_outbox")
+}

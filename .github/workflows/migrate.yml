@@ -1,0 +1,54 @@
+# Applies pending migrations to one environment. Manual, and gated by the
+# GitHub Environment's required reviewers.
+#
+# Needs, per GitHub Environment (Settings → Environments):
+#   secret  MIGRATION_DATABASE_URL  owner role, DIRECT (non-pooled) connection, sslmode=require
+#   var     MIGRATION_RUNNER        a runner that can reach the database
+#                                   (self-hosted in the VNet for a private endpoint)
+#
+# The running app never holds owner credentials; only this job does.
+# Run it BEFORE rolling out an image that needs the new schema.
+name: Migrate database
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        options: [staging, production]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: prisma migrate deploy (${{ inputs.environment }})
+    runs-on: ${{ vars.MIGRATION_RUNNER || 'ubuntu-24.04' }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: npm
+
+      - name: Install dependencies (frozen lockfile)
+        run: npx --yes npm@11.21.0 ci
+
+      - name: Show pending migrations
+        env:
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+        run: npx prisma migrate status || true
+
+      - name: Apply migrations
+        env:
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+        run: npx prisma migrate deploy

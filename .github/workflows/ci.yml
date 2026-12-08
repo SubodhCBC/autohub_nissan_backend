@@ -1,0 +1,74 @@
+# Verifies every push and pull request. Nothing here can reach a real
+# environment: the database and storage are throwaway local containers, and
+# every secret is generated for this run only (scripts/setup-local.mjs).
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NPM_VERSION: 11.21.0
+
+jobs:
+  verify:
+    name: Typecheck, lint, tests, audit, image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Pin third-party actions to a commit SHA in your organisation's policy.
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: npm
+
+      # npm 10 (bundled with Node 22) crashes on this dependency graph.
+      - name: Install dependencies (frozen lockfile)
+        run: npx --yes npm@${NPM_VERSION} ci
+
+      - name: Typecheck (src and test)
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Audit production dependencies
+        run: npx --yes npm@${NPM_VERSION} audit --omit=dev --audit-level=moderate
+
+      - name: Generate a throwaway .env
+        run: node scripts/setup-local.mjs env
+
+      - name: Start Postgres and Azurite
+        run: |
+          set -a; . ./.env; set +a
+          docker compose --profile postgres up -d --wait
+
+      - name: Migrate and enable the application roles
+        run: |
+          npm run db:migrate
+          npm run db:roles
+
+      - name: End-to-end tests with coverage gate
+        run: npm run test:e2e:cov
+
+      - name: Build the runtime and migration images
+        run: |
+          docker build --target runtime -t autohub-api:${{ github.sha }} .
+          docker build --target migrate -t autohub-migrate:${{ github.sha }} .
+
+      - name: Stop services
+        if: always()
+        run: docker compose --profile postgres down -v

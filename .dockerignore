@@ -1,0 +1,24 @@
+# Only what the Dockerfile copies explicitly is needed. Never send secrets or
+# local state to the build context.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+node_modules
+dist
+coverage
+src/generated
+*.tsbuildinfo
+.git
+.github
+.agents
+.claude
+.vscode
+.idea
+test
+logs
+*.log
+docker-compose.yml
