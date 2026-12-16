@@ -158,7 +158,8 @@ describe('Access control (e2e)', () => {
   describe('tenant isolation (RLS)', () => {
     it('gives a dealer no user list and no dealership team routes', async () => {
       await as(userA).get('/api/v1/users?limit=100').expect(403);
-      await as(userA).get('/api/v1/dealers/me/users').expect(404);
+      // GET /dealers/:id/users is the staff and Nissan users panel: a dealer may not read it, even as 'me'.
+      await as(userA).get('/api/v1/dealers/me/users').expect(403);
       await as(userA).post('/api/v1/dealers/me/users').send({ email: 'x@test.autohub.local', fullName: 'X' }).expect(404);
     });
 

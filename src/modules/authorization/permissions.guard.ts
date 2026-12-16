@@ -4,7 +4,7 @@ import { RequestContext } from '../../common/context/request-context.js';
 import { AuditAction } from '../audit/audit-actions.js';
 import { AuditService } from '../audit/audit.service.js';
 import { IS_PUBLIC_KEY } from '../auth/decorators/public.decorator.js';
-import { ANY_AUTHENTICATED_KEY, PERMISSIONS_KEY } from './access.decorators.js';
+import { ANY_AUTHENTICATED_KEY, DENIED_MESSAGE_KEY, PERMISSIONS_KEY } from './access.decorators.js';
 import { hasPermission, type Permission } from './permissions.js';
 
 /**
@@ -51,7 +51,10 @@ export class PermissionsGuard implements CanActivate {
         outcome: 'DENIED',
         metadata: { route: `${context.getClass().name}.${context.getHandler().name}`, missing },
       });
-      throw new ForbiddenException('You do not have permission to perform this action');
+      throw new ForbiddenException(
+        this.reflector.getAllAndOverride<string | undefined>(DENIED_MESSAGE_KEY, targets) ??
+          'You do not have permission to perform this action',
+      );
     }
     return true;
   }

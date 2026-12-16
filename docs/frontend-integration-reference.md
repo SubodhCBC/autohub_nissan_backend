@@ -441,3 +441,82 @@ The batch folder from the shared drive (`vehicles_<batch>.csv`, `photos_<batch>.
 
 Only the importing admin's own uploads count as photos. A loaded vehicle is a `DRAFT`; flagged ones (photo_count mismatch, gaps in numbering, small or portrait photos) have their reasons in the batch's `FLAGGED` issues.
 
+
+## 10. Nissan Dealer Management: NFS and NNZ (built 16 Dec 2026)
+
+Nissan Financial Services (`NISSAN_FINANCIAL_SERVICES`, short code `NFS`) and Nissan New Zealand (`NISSAN_NZ`, `NNZ`) manage dealerships end to end: approval, return, rejection, edits, restriction, suspension and per-user restriction. **AutoHub administrators only read dealerships** (the admin dealer page shows the NFS/NNZ stamps read-only; no Approve, Return, Reject, Edit or Suspend). Both Nissan roles share the `nissan` portal (`/nissan/dealers`, `/nissan/dealer-lists`, `/nissan/history`); their organisation comes from `user.role`. Accounts are created by an AutoHub admin with `POST /users` `{ email, fullName, role: 'NISSAN_FINANCIAL_SERVICES' | 'NISSAN_NZ' }` (no `dealerId`) and activated through the usual OTP flow.
+
+### 10.1 Dealer response changes (breaking)
+
+`nissanApprovals` is replaced, and `purchasingStop` has a new shape:
+
+```ts
+approvals: {
+  NFS: { at, byUserId: string | null, byName, legacy: boolean } | null,
+  NNZ: { at, byUserId: string | null, byName, legacy: boolean } | null,
+  complete: boolean,
+  waitingOn: ('NFS' | 'NNZ')[],          // only while PENDING_APPROVAL
+},
+purchasingStop: { at, byName, org: 'NFS' | 'NNZ' | null, reason: string | null } | null,   // dealer is APPROVED but cannot buy
+suspension:     { at, byName, org: 'NFS' | 'NNZ' | null, reason: string | null } | null,   // status SUSPENDED
+purchasing: { allowed, blockedReason },  // blockedReason adds 'USER_RESTRICTED'
+```
+
+- `legacy: true`: the dealership was approved before both organisations had to approve. The stamp shows that approval (`approvedAt` / `approvedBy`, or "Approved before dual approval").
+- `org: null` on a stop or suspension recorded before the organisation was kept.
+- The dealer sees the stop and suspension reason (in the email and in `GET /dealers/me`).
+- `USER_RESTRICTED` appears only in the dealer's own views (`GET /dealers/me`, `GET /users/me`, the session body). It comes after the dealership-wide reasons: `PENDING_APPROVAL`, `RETURNED_FOR_INFO`, `REJECTED`, `SUSPENDED`, `PURCHASING_STOPPED`, `NO_COMPLIANCE_CENTRE`, then `USER_RESTRICTED`.
+
+### 10.2 Endpoints
+
+| Method and path | Who | Body | Response / errors |
+| --- | --- | --- | --- |
+| `GET /dealers` | admin, auditor, NFS, NNZ | query adds `section=requests\|lists`, `approval=awaiting-me\|approved-by-me` (Nissan only, else 400), `restricted=true\|false` | `requests` = PENDING_APPROVAL + RETURNED_FOR_INFO; `lists` = APPROVED + SUSPENDED + REJECTED. Filters combine with `tab` / `status`. |
+| `GET /dealers/counts` | same | — | adds `byStatus`, `bySection { requests, lists }`, `restricted`, `awaitingMe` (null for non-Nissan) |
+| `POST /dealers/:id/approve/nfs` | NFS only | optional `{ complianceCentreId? }` | Dealer (`approvals.complete` says whether this completed it). 403 "Only Nissan Financial Services staff can give this approval."; 409 "This dealer is not awaiting approval." / "Nissan Financial Services has already approved this dealer." Supports `Idempotency-Key`. |
+| `POST /dealers/:id/approve/nnz` | NNZ only | same | same, for Nissan New Zealand |
+| `POST /dealers/:id/return` | NFS, NNZ | `{ reason }` | Clears both approvals. 409 if not PENDING_APPROVAL. |
+| `POST /dealers/:id/reject` | NFS, NNZ | `{ reason }` | 409 unless PENDING_APPROVAL or RETURNED_FOR_INFO |
+| `PATCH /dealers/:id` | NFS, NNZ | address, location, region, complianceCentreId, cvsOption, primary contact fields | 409 for a REJECTED dealer. `status` is no longer accepted. |
+| `POST /dealers/:id/stop-purchasing` | NFS, NNZ | `{ reason }` (**required**) | Restrict. 409 "Only an approved dealer can be restricted." / "This dealer is already restricted." |
+| `POST /dealers/:id/resume-purchasing` | NFS, NNZ | optional `{ note? }` | Lift. 409 "This dealer is not restricted." Users restricted one by one stay restricted. |
+| `POST /dealers/:id/suspend` | NFS, NNZ | `{ reason }` | APPROVED → SUSPENDED; every user of it is signed out at once. 409 "Only an approved dealer can be suspended." |
+| `POST /dealers/:id/reinstate` | NFS, NNZ | optional `{ note? }` | SUSPENDED → APPROVED (a purchase stop in force stays). 409 "This dealer is not suspended." |
+| `GET /dealers/:id/users` | admin, auditor, NFS, NNZ | — | `{ items: [{ id, fullName, email, status, restriction }], orphanedRestrictions }` |
+| `POST /dealers/:id/users/restrictions` | NFS, NNZ | `{ email, reason }` | `201` Restriction `{ email, userName, at, byName, org, reason }`. 404 "That user does not belong to this dealership."; 409 "{name} is already restricted."; 422 for a REJECTED dealer. |
+| `POST /dealers/:id/users/restrictions/:email/lift` | NFS, NNZ | optional `{ note? }` | `204`; 404 "That user is not restricted." URL-encode the email. |
+| `GET /audit-logs/approval-trail` | admin, auditor, NFS, NNZ | query `filter=ALL\|APPROVALS\|STOPS\|APPLICATION`, `q`, `dealerId`, `page`, `limit` | `{ items: [{ id, occurredAt, dealerId, dealerName, action, event, actorName, actorEmail, actorRole, org, details }], total, page }` |
+| `GET /audit-logs/approval-trail/export` | same | same filters, `limit` ≤ 10 000 | `text/csv`, UTF-8 BOM. Columns: Date and time (NZ), Dealer, Event, By, Organisation, Email, Details. |
+
+`POST /dealers/:id/approve` is removed. Wrong-role calls on the Nissan routes return 403 "Only Nissan Financial Services or Nissan New Zealand staff can do this." and are audited as `DENIED`. Validation errors (such as a missing reason) keep the API's usual `400` shape, with the message "Give a reason. It is kept in the audit trail."
+
+### 10.3 Permissions (new or changed)
+
+| Permission | AUTOHUB_ADMIN | READONLY_AUDITOR | NFS | NNZ |
+| --- | --- | --- | --- | --- |
+| `dealers:read` | ✔ | ✔ | ✔ | ✔ |
+| `dealer-applications:review` (return, reject) | | | ✔ | ✔ |
+| `dealers:approve-nfs` / `dealers:approve-nnz` | | | NFS only | NNZ only |
+| `dealers:manage` (edit, suspend, reinstate) | | | ✔ | ✔ |
+| `dealers:restrict` (dealership and user restriction) | | | ✔ | ✔ |
+| `audit:read` (full log) | ✔ | ✔ | | |
+| `audit:read-approvals` (approval trail) | ✔ | ✔ | ✔ | ✔ |
+| `reports:export` | ✔ | ✔ | ✔ | ✔ |
+
+`dealers:purchasing-control` is gone (now `dealers:restrict`), and AutoHub admins no longer have `dealers:manage`.
+
+### 10.4 Notifications and emails
+
+New `NotificationType` values: `DEALER_APPROVAL_PROGRESS`, `DEALER_SUSPENDED`, `DEALER_REINSTATED`, `DEALER_USER_RESTRICTED`, `DEALER_USER_RESTRICTION_LIFTED`. A notification can now be for one user only, so a dealer user's restriction appears in that user's feed alone.
+
+| Event | Email | Notification |
+| --- | --- | --- |
+| Registered / resubmitted | both Nissan approval inboxes (settings `email.nissanFinancialServices` / `email.nissanNz`) | AutoHub, NFS, NNZ |
+| One organisation approved | — | the other organisation |
+| Both approved | dealer contact | dealer, AutoHub, NFS, NNZ |
+| Restricted / suspended | dealer contact (with the reason) | dealer, AutoHub, NFS, NNZ |
+| Restriction lifted | dealer contact | dealer, AutoHub |
+| Reinstated | dealer contact | dealer, AutoHub, NFS, NNZ |
+| User restricted / lifted | that user | that user, AutoHub |
+
+Nissan links point to `/nissan/dealer-lists/{id}` for APPROVED, SUSPENDED and REJECTED dealers, and to `/nissan/dealers/{id}` otherwise.

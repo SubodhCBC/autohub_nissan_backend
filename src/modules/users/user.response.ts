@@ -40,7 +40,10 @@ export function toUserResponse(user: UserRecord): UserResponse {
   };
 }
 
-export function toCurrentUserResponse(user: UserRecord, dealer: DealerPurchasingState | null): CurrentUserResponse {
+export function toCurrentUserResponse(
+  user: UserRecord,
+  dealer: { readonly dealer: DealerPurchasingState; readonly userRestricted: boolean } | null,
+): CurrentUserResponse {
   return {
     id: user.id,
     email: user.email,
@@ -49,6 +52,6 @@ export function toCurrentUserResponse(user: UserRecord, dealer: DealerPurchasing
     status: user.status,
     lastLoginAt: user.lastLoginAt,
     createdAt: user.createdAt,
-    purchasing: user.role === 'DEALER' && dealer ? toPurchasingResponse(dealer) : null,
+    purchasing: user.role === 'DEALER' && dealer ? toPurchasingResponse(dealer.dealer, dealer.userRestricted) : null,
   };
 }

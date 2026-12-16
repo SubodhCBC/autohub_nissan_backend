@@ -14,16 +14,19 @@ const NIL_UUID = '00000000-0000-0000-0000-000000000000';
  * browse); this filter keeps the query and its counts on the caller's own feed.
  */
 export function visibleNotificationWhere(principal: Principal): Prisma.NotificationWhereInput {
+  // A notification for one user only (e.g. their own Buy Now restriction) is in that user's feed alone.
+  const ownUser: Prisma.NotificationWhereInput = { OR: [{ userId: null }, { userId: principal.userId }] };
   if (principal.role === 'DEALER') {
     return {
       AND: [
         { OR: [{ targetRole: null }, { targetRole: 'DEALER' }] },
         { OR: [{ dealerId: null }, { dealerId: principal.dealerId ?? NIL_UUID }] },
+        ownUser,
       ],
     };
   }
   return {
-    OR: [{ targetRole: null }, { targetRole: principal.role }],
+    AND: [{ OR: [{ targetRole: null }, { targetRole: principal.role }] }, ownUser],
   };
 }
 

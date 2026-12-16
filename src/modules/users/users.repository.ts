@@ -117,12 +117,23 @@ export class UsersRepository {
   }
 
   /** The caller's dealership columns that decide whether it may buy; null for users without one. */
-  async dealerPurchasingState(tx: Tx, dealerId: string | null): Promise<DealerPurchasingState | null> {
+  /** The dealership's Buy Now state and whether Nissan has restricted this user (by email). */
+  async dealerPurchasingState(
+    tx: Tx,
+    dealerId: string | null,
+    email: string,
+  ): Promise<{ readonly dealer: DealerPurchasingState; readonly userRestricted: boolean } | null> {
     if (!dealerId) return null;
-    return tx.dealer.findUnique({
+    const dealer = await tx.dealer.findUnique({
       where: { id: dealerId },
       select: { status: true, purchasingStoppedAt: true, complianceCentreId: true },
     });
+    if (!dealer) return null;
+    const restriction = await tx.dealerUserRestriction.findUnique({
+      where: { dealerId_email: { dealerId, email } },
+      select: { id: true },
+    });
+    return { dealer, userRestricted: restriction !== null };
   }
 
   async deletePendingUser(tx: Tx, id: string): Promise<number> {

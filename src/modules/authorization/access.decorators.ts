@@ -3,6 +3,7 @@ import type { Permission } from './permissions.js';
 
 export const PERMISSIONS_KEY = 'authz:permissions';
 export const ANY_AUTHENTICATED_KEY = 'authz:any-authenticated';
+export const DENIED_MESSAGE_KEY = 'authz:denied-message';
 
 /**
  * The caller needs ALL listed permissions. Checked by `PermissionsGuard`;
@@ -16,3 +17,6 @@ export const RequirePermissions = (...permissions: [Permission, ...Permission[]]
  * explicitly — a route that declares no access rule is denied.
  */
 export const AnyAuthenticatedUser = () => SetMetadata(ANY_AUTHENTICATED_KEY, true);
+
+/** The 403 message when the caller lacks a permission the route requires (default: a generic one). */
+export const DeniedMessage = (message: string) => SetMetadata(DENIED_MESSAGE_KEY, message);

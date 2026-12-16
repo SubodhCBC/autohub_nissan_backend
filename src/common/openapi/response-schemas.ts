@@ -20,7 +20,12 @@ import {
   VehicleImportIssueScope,
   VehicleStatus,
 } from '../../generated/prisma/enums.js';
-import type { DealerListItemResponse, DealerResponse } from '../../modules/dealers/dealer.response.js';
+import type {
+  DealerListItemResponse,
+  DealerResponse,
+  DealerUserRestrictionResponse,
+  DealerUsersResponse,
+} from '../../modules/dealers/dealer.response.js';
 import type { ComponentCBreakdown, LandedPriceBreakdown } from '../../modules/pricing/pricing.types.js';
 import type { PurchaseResponse } from '../../modules/purchases/purchase.response.js';
 import type { GlobalSearchResponse } from '../../modules/search/search.response.js';
@@ -50,6 +55,7 @@ import type {
 } from '../../modules/settings/settings.response.js';
 import type { SignedUrl } from '../../modules/storage/blob-storage.service.js';
 import type { AuditLogResponse } from '../../modules/audit/audit.service.js';
+import type { ApprovalTrailItemResponse } from '../../modules/audit/approval-trail.service.js';
 import { AUDIT_CATEGORIES } from '../../modules/audit/audit-categories.js';
 import type { DashboardSummaryResponse } from '../../modules/dashboard/dashboard.calculator.js';
 import type {
@@ -408,13 +414,27 @@ export const purchaseCountsResponseSchema = z.object({
 
 // --- dealers ----------------------------------------------------------------------
 
-const nissanApproval = z.object({ approvedAt: dateTime, approvedBy: z.string() });
+const nissanOrg = z.enum(['NFS', 'NNZ']);
 
-/** Whether Buy Now is open to a dealership, and why not. */
+/** One Nissan organisation's approval; `legacy` for a dealership approved before dual approval. */
+const orgApproval = z.object({ at: dateTime, byUserId: uuid.nullable(), byName: z.string(), legacy: z.boolean() });
+
+/** A Nissan decision in force: the purchase stop or the suspension. */
+const nissanAction = z.object({ at: dateTime, byName: z.string(), org: nissanOrg.nullable(), reason: z.string().nullable() });
+
+/** Whether Buy Now is open to a dealership (or, for the dealer's own views, to that user), and why not. */
 const purchasingSchema = z.object({
   allowed: z.boolean(),
   blockedReason: z
-    .enum(['PENDING_APPROVAL', 'RETURNED_FOR_INFO', 'REJECTED', 'SUSPENDED', 'PURCHASING_STOPPED', 'NO_COMPLIANCE_CENTRE'])
+    .enum([
+      'PENDING_APPROVAL',
+      'RETURNED_FOR_INFO',
+      'REJECTED',
+      'SUSPENDED',
+      'PURCHASING_STOPPED',
+      'NO_COMPLIANCE_CENTRE',
+      'USER_RESTRICTED',
+    ])
     .nullable(),
 });
 
@@ -439,11 +459,14 @@ const dealerShape = {
   returnedAt: dateTime.nullable(),
   approvedAt: dateTime.nullable(),
   approvedBy: z.string().nullable(),
-  nissanApprovals: z.object({
-    nissanFinancialServices: nissanApproval.nullable(),
-    nissanNz: nissanApproval.nullable(),
+  approvals: z.object({
+    NFS: orgApproval.nullable(),
+    NNZ: orgApproval.nullable(),
+    complete: z.boolean(),
+    waitingOn: z.array(nissanOrg),
   }),
-  purchasingStop: z.object({ stoppedAt: dateTime, stoppedBy: z.string(), reason: z.string().nullable() }).nullable(),
+  purchasingStop: nissanAction.nullable(),
+  suspension: nissanAction.nullable(),
   purchasing: purchasingSchema,
   createdAt: dateTime,
   updatedAt: dateTime,
@@ -454,6 +477,33 @@ export const dealerListItemSchema = schemaMatches<DealerListItemResponse>()(
   z.object({ ...dealerShape, purchaseCount: z.number().int() }),
 );
 
+const dealerUserRestriction = z.object({
+  email: z.string(),
+  userName: z.string(),
+  at: dateTime,
+  byName: z.string(),
+  org: nissanOrg,
+  reason: z.string(),
+});
+
+export const dealerUserRestrictionResponseSchema =
+  schemaMatches<DealerUserRestrictionResponse>()(dealerUserRestriction);
+
+export const dealerUsersResponseSchema = schemaMatches<DealerUsersResponse>()(
+  z.object({
+    items: z.array(
+      z.object({
+        id: uuid,
+        fullName: z.string(),
+        email: z.string(),
+        status: z.enum(UserStatus),
+        restriction: dealerUserRestriction.nullable(),
+      }),
+    ),
+    orphanedRestrictions: z.array(dealerUserRestriction),
+  }),
+);
+
 export const dealerCountsResponseSchema = z.object({
   byTab: z.object({
     PENDING: z.number().int(),
@@ -461,6 +511,13 @@ export const dealerCountsResponseSchema = z.object({
     APPROVED: z.number().int(),
     REJECTED: z.number().int(),
   }),
+  byStatus: z.record(z.enum(DealerStatus), z.number().int()),
+  /** The Nissan portal's pages: requests (awaiting approval, returned) and lists (approved, suspended, rejected). */
+  bySection: z.object({ requests: z.number().int(), lists: z.number().int() }),
+  /** Approved dealers whose purchases Nissan has stopped. */
+  restricted: z.number().int(),
+  /** Nissan staff: applications awaiting their own organisation's approval; null for other roles. */
+  awaitingMe: z.number().int().nullable(),
   /** All dealers: applications waiting for review. */
   awaitingReview: z.number().int(),
   /** Approved dealers with no compliance centre, or no delivery rate for their centre and town. */
@@ -703,6 +760,23 @@ export const adminSettingsResponseSchema = schemaMatches<AdminSettingsResponse>(
     listingHours: z.number().int(),
     termsVersion: z.string(),
     updatedAt: dateTime,
+  }),
+);
+
+/** One row of the dealer approval trail. */
+export const approvalTrailItemSchema = schemaMatches<ApprovalTrailItemResponse>()(
+  z.object({
+    id: uuid,
+    occurredAt: dateTime,
+    dealerId: z.string(),
+    dealerName: z.string().nullable(),
+    action: z.string(),
+    event: z.string(),
+    actorName: z.string().nullable(),
+    actorEmail: z.string().nullable(),
+    actorRole: z.enum(UserRole).nullable(),
+    org: z.enum(['NFS', 'NNZ']).nullable(),
+    details: z.string(),
   }),
 );
 

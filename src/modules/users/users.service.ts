@@ -46,7 +46,7 @@ export class UsersService {
     return this.db.asCurrentUser(async (tx) => {
       const user = await this.users.findById(tx, principal.userId);
       if (!user) throw new NotFoundException();
-      return toCurrentUserResponse(user, await this.users.dealerPurchasingState(tx, user.dealerId));
+      return toCurrentUserResponse(user, await this.users.dealerPurchasingState(tx, user.dealerId, user.email));
     });
   }
 

@@ -307,7 +307,7 @@ export class AuthService {
     const access = await this.accessTokens.issue({ userId: user.id, sessionId });
     const profile = await this.users.findById(tx, user.id);
     if (!profile) throw new UnauthorizedException(INVALID_SESSION);
-    const dealer = await this.users.dealerPurchasingState(tx, profile.dealerId);
+    const dealer = await this.users.dealerPurchasingState(tx, profile.dealerId, profile.email);
     return {
       accessToken: access.token,
       tokenType: 'Bearer',

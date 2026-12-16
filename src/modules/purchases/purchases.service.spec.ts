@@ -191,6 +191,9 @@ describe('PurchasesService', () => {
           dealerId,
         }),
       },
+      dealerUserRestriction: {
+        findUnique: vi.fn().mockResolvedValue(null),
+      },
       dealer: {
         findUnique: vi.fn().mockResolvedValue({
           id: dealerId,
@@ -404,6 +407,21 @@ describe('PurchasesService', () => {
       ),
     ).rejects.toThrow(/Nissan has stopped purchases for your dealership/);
     expect(stoppedRepo.lockVehicleRow).not.toHaveBeenCalled();
+
+    // Nissan restricted this one dealer user: the dealership can buy, this user cannot.
+    const restrictionLookup = vi.fn().mockResolvedValue({ id: 'r-1' });
+    const { service: restrictedUserSvc, purchasesRepo: restrictedRepo } = await makeService({
+      txOverrides: { dealerUserRestriction: { findUnique: restrictionLookup } },
+    });
+    await expect(
+      runAs({ userId, sessionId: 's1', role: 'DEALER', dealerId, email: 'sam@dealer.nz' }, () =>
+        restrictedUserSvc.buyNow({ vehicleId, fulfilment: 'AUTOHUB_DELIVERY', termsAccepted: true }),
+      ),
+    ).rejects.toThrow(/Nissan has restricted your account from purchasing/);
+    expect(restrictionLookup).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { dealerId_email: { dealerId, email: 'sam@dealer.nz' } } }),
+    );
+    expect(restrictedRepo.lockVehicleRow).not.toHaveBeenCalled();
 
     const { service: raceSvc } = await makeService({
       repoOverrides: { markVehicleSold: vi.fn().mockResolvedValue(false) },

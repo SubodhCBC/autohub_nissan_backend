@@ -43,6 +43,8 @@ const NOT_APPROVED_MESSAGES: Partial<Record<string, string>> = {
 };
 const PURCHASING_STOPPED_MESSAGE =
   'Nissan has stopped purchases for your dealership. Please contact Nissan New Zealand or Nissan Financial Services.';
+const USER_RESTRICTED_MESSAGE =
+  'Nissan has restricted your account from purchasing. Please contact Nissan New Zealand or Nissan Financial Services.';
 
 @Injectable()
 export class PurchasesService {
@@ -109,6 +111,13 @@ export class PurchasesService {
         }
         if (!dealer.complianceCentreId) {
           throw new BadRequestException('Dealership compliance centre must be assigned before purchasing');
+        }
+        const restriction = await tx.dealerUserRestriction.findUnique({
+          where: { dealerId_email: { dealerId, email: principal.email } },
+          select: { id: true },
+        });
+        if (restriction) {
+          throw new ForbiddenException(USER_RESTRICTED_MESSAGE);
         }
 
         const locked = await this.purchases.lockVehicleRow(tx, input.vehicleId);
