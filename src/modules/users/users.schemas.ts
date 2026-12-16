@@ -1,16 +1,10 @@
 import { z } from 'zod';
-import { cursorPageQuerySchema } from '../../common/http/pagination.js';
+import { pageQuerySchema } from '../../common/http/pagination.js';
 import { emailSchema } from '../../common/validation/email.js';
 import { UserRole, UserStatus } from '../../generated/prisma/enums.js';
 
-const DEALER_ROLES: ReadonlySet<UserRole> = new Set([
-  UserRole.DEALER_APPLICANT,
-  UserRole.DEALER_USER,
-  UserRole.DEALER_ADMIN,
-]);
-
 export function isDealerRole(role: UserRole): boolean {
-  return DEALER_ROLES.has(role);
+  return role === UserRole.DEALER;
 }
 
 export const createUserSchema = z
@@ -22,7 +16,7 @@ export const createUserSchema = z
   })
   .refine((input) => isDealerRole(input.role) === (input.dealerId !== null), {
     path: ['dealerId'],
-    message: 'dealer roles require a dealerId; platform roles must not have one',
+    message: 'the DEALER role requires a dealerId; other roles must not have one',
   });
 
 export type CreateUserInput = z.infer<typeof createUserSchema>;
@@ -33,10 +27,28 @@ export const updateUserStatusSchema = z.strictObject({
 
 export type UpdateUserStatusInput = z.infer<typeof updateUserStatusSchema>;
 
+/**
+ * Admin edit of a user. Email is the sign-in identity and is not editable here. Whether role and
+ * dealer fit together is checked against the stored account (a field left out keeps its value).
+ */
+export const updateUserSchema = z
+  .strictObject({
+    fullName: z.string().trim().min(1).max(120).optional(),
+    role: z.enum(UserRole).optional(),
+    dealerId: z.uuid().nullable().optional(),
+  })
+  .refine((input) => Object.values(input).some((value) => value !== undefined), {
+    message: 'Provide at least one field to update',
+  });
+
+export type UpdateUserInput = z.infer<typeof updateUserSchema>;
+
 export const userIdParamSchema = z.uuid();
 
 /** Cursor page plus optional filters for GET /users. RLS still decides which rows exist. */
-export const listUsersQuerySchema = cursorPageQuerySchema.extend({
+export const listUsersQuerySchema = pageQuerySchema.extend({
+  /** Name or email. */
+  search: z.string().trim().min(1).max(120).optional(),
   role: z.enum(UserRole).optional(),
   status: z.enum(UserStatus).optional(),
   dealerId: z.uuid().optional(),

@@ -12,11 +12,11 @@ describe('Access control (e2e)', () => {
     get: (path: string) => t.http().get(path).set('Authorization', `Bearer ${user.accessToken}`),
     post: (path: string) => t.http().post(path).set('Authorization', `Bearer ${user.accessToken}`),
     patch: (path: string) => t.http().patch(path).set('Authorization', `Bearer ${user.accessToken}`),
+    delete: (path: string) => t.http().delete(path).set('Authorization', `Bearer ${user.accessToken}`),
   });
 
   let dealerA: string;
   let dealerB: string;
-  let adminA: SignedInUser;
   let userA: SignedInUser;
   let colleagueA: SignedInUser;
   let userB: SignedInUser;
@@ -26,11 +26,10 @@ describe('Access control (e2e)', () => {
   beforeAll(async () => {
     await t.start();
     [dealerA, dealerB] = [await t.createDealer(), await t.createDealer()];
-    adminA = await t.signIn(await t.createUser('DEALER_ADMIN', dealerA));
-    userA = await t.signIn(await t.createUser('DEALER_USER', dealerA));
-    colleagueA = await t.signIn(await t.createUser('DEALER_USER', dealerA));
+    userA = await t.signIn(await t.createUser('DEALER', dealerA));
+    colleagueA = await t.signIn(await t.createUser('DEALER', dealerA));
     await t.resetRateLimits();
-    userB = await t.signIn(await t.createUser('DEALER_USER', dealerB));
+    userB = await t.signIn(await t.createUser('DEALER', dealerB));
     staff = await t.signIn(await t.createUser('AUTOHUB_ADMIN'));
     auditor = await t.signIn(await t.createUser('READONLY_AUDITOR'));
   });
@@ -57,24 +56,25 @@ describe('Access control (e2e)', () => {
       await as(auditor).get('/api/v1/audit-logs').expect(200);
       await as(auditor)
         .post('/api/v1/users')
-        .send({ email: 'x@test.autohub.local', fullName: 'X', role: 'NISSAN_JAPAN' })
+        .send({ email: 'x@test.autohub.local', fullName: 'X', role: 'HEIWA_AUTO' })
         .expect(403);
     });
 
     it('lets staff create an invited (pending) user — never an active one', async () => {
       const email = `invited.${Date.now()}@test.autohub.local`;
+      const since = await t.dbNow();
       const res = await as(staff)
         .post('/api/v1/users')
-        .send({ email, fullName: 'Invited Dealer', role: 'DEALER_USER', dealerId: dealerB })
+        .send({ email, fullName: 'Invited Dealer', role: 'DEALER', dealerId: dealerB })
         .expect(201);
-      expect(res.body).toMatchObject({ email, status: 'PENDING_ACTIVATION', dealerId: dealerB, mfaEnabled: false });
-      expect((await t.deliverMail()).some((m) => m.to === email)).toBe(true);
+      expect(res.body).toMatchObject({ email, status: 'PENDING_ACTIVATION', dealerId: dealerB });
+      expect((await t.queuedMailSince(since)).some((m) => m.to === email)).toBe(true);
     });
 
     it('rejects a dealer role without a dealer (and a platform role with one)', async () => {
       await as(staff)
         .post('/api/v1/users')
-        .send({ email: 'orphan@test.autohub.local', fullName: 'Orphan', role: 'DEALER_USER' })
+        .send({ email: 'orphan@test.autohub.local', fullName: 'Orphan', role: 'DEALER' })
         .expect(400);
       await as(staff)
         .post('/api/v1/users')
@@ -83,7 +83,7 @@ describe('Access control (e2e)', () => {
     });
 
     it('cuts off a suspended user immediately, even with an unexpired access token', async () => {
-      const victim = await t.signIn(await t.createUser('DEALER_USER', dealerB));
+      const victim = await t.signIn(await t.createUser('DEALER', dealerB));
       await as(victim).get('/api/v1/users/me').expect(200);
 
       await as(staff).patch(`/api/v1/users/${victim.id}/status`).send({ status: 'SUSPENDED' }).expect(200);
@@ -92,28 +92,90 @@ describe('Access control (e2e)', () => {
     });
   });
 
+  describe('user administration', () => {
+    it('lets staff edit name, role and dealership, applying the change on the next request', async () => {
+      const target = await t.signIn(await t.createUser('DEALER', dealerB));
+
+      const renamed = await as(staff).patch(`/api/v1/users/${target.id}`).send({ fullName: 'Renamed User' }).expect(200);
+      expect(renamed.body).toMatchObject({ id: target.id, fullName: 'Renamed User', role: 'DEALER', dealerId: dealerB });
+
+      // Dealer of one dealership -> Nissan reviewer; the existing token picks up the new role.
+      await as(target).get('/api/v1/dealers').expect(403);
+      const moved = await as(staff)
+        .patch(`/api/v1/users/${target.id}`)
+        .send({ role: 'NISSAN_NZ', dealerId: null })
+        .expect(200);
+      expect(moved.body).toMatchObject({ role: 'NISSAN_NZ', dealerId: null });
+      await as(target).get('/api/v1/dealers').expect(200);
+
+      // Role and dealership must still fit together; own role is off limits.
+      await as(staff).patch(`/api/v1/users/${target.id}`).send({ role: 'DEALER' }).expect(400);
+      await as(staff).patch(`/api/v1/users/${target.id}`).send({ dealerId: dealerA }).expect(400);
+      await as(staff).patch(`/api/v1/users/${staff.id}`).send({ role: 'HEIWA_AUTO', dealerId: null }).expect(400);
+      await as(staff).patch(`/api/v1/users/${target.id}`).send({}).expect(400);
+      await as(auditor).patch(`/api/v1/users/${target.id}`).send({ fullName: 'Nope' }).expect(403);
+      await as(userA).patch(`/api/v1/users/${colleagueA.id}`).send({ fullName: 'Nope' }).expect(403);
+
+      const { rows } = await t.owner.query(
+        `SELECT metadata FROM audit_logs WHERE action = 'users.updated' AND target_id = $1 ORDER BY occurred_at`,
+        [target.id],
+      );
+      expect(rows.at(-1).metadata).toMatchObject({ roleFrom: 'DEALER', roleTo: 'NISSAN_NZ', dealerFrom: dealerB, dealerTo: null });
+    });
+
+    it('deletes an account without history, but not one with purchases or files, nor their own', async () => {
+      const invited = await as(staff)
+        .post('/api/v1/users')
+        .send({ email: `delete.me.${Date.now()}@test.autohub.local`, fullName: 'Delete Me', role: 'HEIWA_AUTO' })
+        .expect(201);
+      await as(auditor).delete(`/api/v1/users/${invited.body.id}`).expect(403);
+      await as(staff).delete(`/api/v1/users/${invited.body.id}`).expect(204);
+      await as(staff).delete(`/api/v1/users/${invited.body.id}`).expect(404);
+
+      // A signed-in user (sessions) without business records is deleted with them.
+      const signedIn = await t.signIn(await t.createUser('DEALER', dealerB));
+      await as(staff).delete(`/api/v1/users/${signedIn.id}`).expect(204);
+      await as(signedIn).get('/api/v1/users/me').expect(401);
+      const { rows: sessions } = await t.owner.query('SELECT 1 FROM sessions WHERE user_id = $1', [signedIn.id]);
+      expect(sessions).toHaveLength(0);
+
+      // An uploader keeps their account: suspend instead.
+      const uploader = await t.signIn(await t.createUser('DEALER', dealerB));
+      const photo = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#123456' } }).jpeg().toBuffer();
+      await t.http().post('/api/v1/files').set('Authorization', `Bearer ${uploader.accessToken}`).attach('file', photo, 'p.jpg').expect(201);
+      const blocked = await as(staff).delete(`/api/v1/users/${uploader.id}`).expect(409);
+      expect(blocked.body.message).toContain('Suspend the account instead');
+
+      await as(staff).delete(`/api/v1/users/${staff.id}`).expect(400);
+
+      const { rows } = await t.owner.query(`SELECT 1 FROM audit_logs WHERE action = 'users.deleted' AND target_id = $1`, [
+        invited.body.id,
+      ]);
+      expect(rows).toHaveLength(1);
+    });
+  });
+
   describe('tenant isolation (RLS)', () => {
-    it('shows a dealer admin only the users of their own dealership', async () => {
-      const res = await as(adminA).get('/api/v1/users?limit=100').expect(200);
-      const dealerIds = new Set(res.body.items.map((u: { dealerId: string }) => u.dealerId));
-      expect(dealerIds).toEqual(new Set([dealerA]));
-      const ids = res.body.items.map((u: { id: string }) => u.id);
-      expect(ids).toEqual(expect.arrayContaining([adminA.id, userA.id, colleagueA.id]));
-      expect(ids).not.toContain(userB.id);
+    it('gives a dealer no user list and no dealership team routes', async () => {
+      await as(userA).get('/api/v1/users?limit=100').expect(403);
+      await as(userA).get('/api/v1/dealers/me/users').expect(404);
+      await as(userA).post('/api/v1/dealers/me/users').send({ email: 'x@test.autohub.local', fullName: 'X' }).expect(404);
     });
 
     it('shows staff users across all dealerships', async () => {
       // Filtered per dealership, so the result does not depend on how many users the test database holds.
       const idsIn = async (dealerId: string) =>
         (await as(staff).get(`/api/v1/users?dealerId=${dealerId}&limit=100`).expect(200)).body.items.map((u: { id: string }) => u.id);
-      expect(await idsIn(dealerA)).toEqual(expect.arrayContaining([userA.id, adminA.id]));
+      expect(await idsIn(dealerA)).toEqual(expect.arrayContaining([userA.id, colleagueA.id]));
       expect(await idsIn(dealerB)).toEqual(expect.arrayContaining([userB.id]));
     });
 
-    it('reports MFA status on the profile', async () => {
+    it('returns the profile without permissions, dealerId or credential fields', async () => {
       const res = await as(userA).get('/api/v1/users/me').expect(200);
-      expect(res.body).toMatchObject({ id: userA.id, mfaEnabled: true, dealerId: dealerA });
-      expect(res.body.permissions).toContain('files:upload');
+      expect(res.body).toMatchObject({ id: userA.id });
+      expect(res.body).not.toHaveProperty('mfaEnabled');
+      expect(res.body).not.toHaveProperty('permissions');
+      expect(res.body).not.toHaveProperty('dealerId');
       expect(res.body).not.toHaveProperty('passwordHash');
     });
   });

@@ -21,6 +21,7 @@ describe('Account recovery and administration (e2e)', () => {
       // A pending account (like the first admin from the CLI): taking it over would be a full compromise.
       const user = await t.createUser('AUTOHUB_ADMIN');
       await t.owner.query(`UPDATE users SET status = 'PENDING_ACTIVATION', password_hash = NULL WHERE id = $1`, [user.id]);
+      const testStart = await t.dbNow();
 
       const wrong = (code: string) => (code === '000000' ? '111111' : '000000');
       let failures = 0;
@@ -36,45 +37,37 @@ describe('Account recovery and administration (e2e)', () => {
       }
 
       // The cap is reached: no new code is issued or sent for the next 24 hours.
-      const before = (await t.deliverMail()).filter((m) => m.to === user.email).length;
+      const afterCap = await t.dbNow();
       await t.http().post('/api/v1/auth/password/forgot').send({ email: user.email }).expect(202);
-      const after = await t.deliverMail();
-      const newMail = after.filter((m) => m.to === user.email).slice(before);
+      const newMail = (await t.queuedMailSince(afterCap)).filter((m) => m.to === user.email);
       expect(newMail.some((m) => /verification code is/.test(m.text))).toBe(false);
 
       const locked = await t.owner.query(`SELECT 1 FROM audit_logs WHERE action = 'auth.password_reset.locked' AND actor_user_id = $1`, [user.id]);
       expect(locked.rowCount).toBe(1);
-      expect(after.some((m) => m.to === user.email && /Password reset blocked/.test(m.subject))).toBe(true);
+      // The owner was told when the 10th wrong code hit the cap.
+      const allMail = (await t.queuedMailSince(testStart)).filter((m) => m.to === user.email);
+      expect(allMail.some((m) => /Password reset blocked/.test(m.subject))).toBe(true);
     });
   });
 
-  describe('admin-assisted MFA reset', () => {
-    it('removes the factor, signs the user out and requires a new enrolment', async () => {
-      const admin = await t.signIn(await t.createUser('AUTOHUB_ADMIN'));
-      const otherAdmin = await t.signIn(await t.createUser('AUTOHUB_ADMIN'));
-      const target = await t.signIn(await t.createUser('AUTOHUB_ADMIN'));
-      await t.resetRateLimits();
+  describe('sign-in code for a newly activated account', () => {
+    it('activates with the reset code, then signs in with a separate emailed sign-in code', async () => {
+      const user = await t.createUser('AUTOHUB_ADMIN');
+      await t.owner.query(`UPDATE users SET status = 'PENDING_ACTIVATION', password_hash = NULL WHERE id = $1`, [user.id]);
 
-      const res = await t.http().post(`/api/v1/users/${target.id}/mfa/reset`).set('Authorization', `Bearer ${admin.accessToken}`).expect(200);
-      expect(res.body).toMatchObject({ id: target.id, mfaEnabled: false });
+      await t.http().post('/api/v1/auth/password/forgot').send({ email: user.email }).expect(202);
+      const resetCode = await t.mailedCodeFor(user.email);
+      const { body } = await t.http().post('/api/v1/auth/password/verify-code').send({ email: user.email, code: resetCode }).expect(200);
+      await t.http().post('/api/v1/auth/password/reset').send({ resetToken: body.resetToken, newPassword: STRONG_PASSWORD }).expect(204);
 
-      // Signed out everywhere, and the next sign-in demands enrolment again.
-      await t.http().get('/api/v1/users/me').set('Authorization', `Bearer ${target.accessToken}`).expect(401);
-      const login = await t.http().post('/api/v1/auth/login').send({ email: target.email, password: STRONG_PASSWORD }).expect(200);
-      expect(login.body.next).toBe('MFA_ENROLL');
-
-      // The user and every OTHER admin are told.
-      const mail = await t.deliverMail();
-      expect(mail.some((m) => m.to === target.email && /Two-step verification was reset/.test(m.subject))).toBe(true);
-      expect(mail.some((m) => m.to === otherAdmin.email && /administrator MFA reset/.test(m.subject))).toBe(true);
-      expect(mail.some((m) => m.to === admin.email && /administrator MFA reset/.test(m.subject))).toBe(false);
+      const signedIn = await t.signIn({ ...user, password: STRONG_PASSWORD });
+      await t.http().get('/api/v1/users/me').set('Authorization', `Bearer ${signedIn.accessToken}`).expect(200);
     });
 
-    it('is refused for your own account and for non-admins', async () => {
+    it('no longer offers the TOTP-era admin MFA reset', async () => {
       const admin = await t.signIn(await t.createUser('AUTOHUB_ADMIN'));
-      const auditor = await t.signIn(await t.createUser('READONLY_AUDITOR'));
-      await t.http().post(`/api/v1/users/${admin.id}/mfa/reset`).set('Authorization', `Bearer ${admin.accessToken}`).expect(400);
-      await t.http().post(`/api/v1/users/${admin.id}/mfa/reset`).set('Authorization', `Bearer ${auditor.accessToken}`).expect(403);
+      const target = await t.createUser('AUTOHUB_ADMIN');
+      await t.http().post(`/api/v1/users/${target.id}/mfa/reset`).set('Authorization', `Bearer ${admin.accessToken}`).expect(404);
     });
   });
 
@@ -98,7 +91,7 @@ describe('Account recovery and administration (e2e)', () => {
 
   describe('maintenance', () => {
     it('purges long-expired sessions, and skips the round while another replica holds the lock', async () => {
-      const user = await t.signIn(await t.createUser('DEALER_USER', await t.createDealer()));
+      const user = await t.signIn(await t.createUser('DEALER', await t.createDealer()));
       await t.owner.query(`UPDATE sessions SET expires_at = now() - interval '31 days' WHERE user_id = $1`, [user.id]);
       const maintenance = t.app.get(MaintenanceService);
 

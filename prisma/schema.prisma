@@ -1,6 +1,6 @@
 // AutoHub — Dealer Order Platform
 //
-// Security model (see prisma/migrations/*_security_rls):
+// Security model (see prisma/migrations/*_security_rls & *_phase2_schema_rls):
 //   * Every tenant-bearing table has Row-Level Security ENABLED and FORCED.
 //   * The app connects as `autohub_app` (no BYPASSRLS, owns nothing) and sets
 //     `app.user_id`, `app.role`, `app.dealer_id` per transaction.
@@ -22,21 +22,25 @@ datasource db {
 }
 
 // ---------------------------------------------------------------------------
-// Identity
+// Identity & Dealerships
 // ---------------------------------------------------------------------------
 
-/// Roles from USER_ROLES.md. Permissions per role live in code (src/modules/authorization).
+/// Portal roles aligned to the frontend prototype.
+/// Nissan Japan (Party A) has no login and receives purchase emails only.
 enum UserRole {
-  DEALER_APPLICANT
-  DEALER_USER
-  DEALER_ADMIN
+  /// A dealership's login. What it may do follows the dealership's status.
+  DEALER
   AUTOHUB_ADMIN
-  NISSAN_JAPAN
+  HEIWA_AUTO
   READONLY_AUDITOR
+  /// Nissan Financial Services staff: approve dealerships, stop or resume their purchases.
+  NISSAN_FINANCIAL_SERVICES
+  /// Nissan New Zealand staff: approve dealerships, stop or resume their purchases.
+  NISSAN_NZ
 }
 
 enum UserStatus {
-  /// Created by an administrator; the user sets a password via the activation (OTP) flow.
+  /// Created by an administrator or registration; the user sets a password via the activation (OTP) flow.
   PENDING_ACTIVATION
   ACTIVE
   SUSPENDED
@@ -50,17 +54,62 @@ enum DealerStatus {
   SUSPENDED
 }
 
+enum ComplianceCentreId {
+  AKL
+  WLG
+  NSN
+  CHC
+}
+
+enum CvsOption {
+  AUTOHUB_MANAGED
+  OWN_ACCOUNT
+}
+
 model Dealer {
-  id         String       @id @default(uuid(7)) @db.Uuid
-  dealerCode String       @unique @map("dealer_code") @db.VarChar(32)
-  legalName  String       @map("legal_name") @db.VarChar(200)
-  status     DealerStatus @default(PENDING_APPROVAL)
-  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt  DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+  id                        String              @id @default(uuid(7)) @db.Uuid
+  dealerCode                String              @unique @map("dealer_code") @db.VarChar(32)
+  legalName                 String              @map("legal_name") @db.VarChar(200)
+  nzbn                      String?             @unique @db.VarChar(13)
+  address                   String              @default("") @db.VarChar(300)
+  location                  String              @default("") @db.VarChar(100)
+  region                    String              @default("") @db.VarChar(100)
+  complianceCentreId        ComplianceCentreId? @map("compliance_centre_id")
+  cvsOption                 CvsOption?          @map("cvs_option")
+  status                    DealerStatus        @default(PENDING_APPROVAL)
+  primaryContactName        String              @default("") @map("primary_contact_name") @db.VarChar(120)
+  primaryContactEmail       String              @default("") @map("primary_contact_email") @db.VarChar(254)
+  primaryContactPhone       String              @default("") @map("primary_contact_phone") @db.VarChar(40)
+  termsAcceptedVersion      String              @default("") @map("terms_accepted_version") @db.VarChar(64)
+  termsAcceptedAt           DateTime?           @map("terms_accepted_at") @db.Timestamptz(3)
+  emailVerified             Boolean             @default(false) @map("email_verified")
+  returnReason              String?             @map("return_reason") @db.VarChar(500)
+  returnedAt                DateTime?           @map("returned_at") @db.Timestamptz(3)
+  approvedAt                DateTime?           @map("approved_at") @db.Timestamptz(3)
+  approvedByUserId          String?             @map("approved_by_user_id") @db.Uuid
+  approvedByName            String?             @map("approved_by_name") @db.VarChar(120)
+  /// Both Nissan organisations must approve before the dealership becomes APPROVED.
+  nfsApprovedAt             DateTime?           @map("nfs_approved_at") @db.Timestamptz(3)
+  nfsApprovedByUserId       String?             @map("nfs_approved_by_user_id") @db.Uuid
+  nfsApprovedByName         String?             @map("nfs_approved_by_name") @db.VarChar(120)
+  nnzApprovedAt             DateTime?           @map("nnz_approved_at") @db.Timestamptz(3)
+  nnzApprovedByUserId       String?             @map("nnz_approved_by_user_id") @db.Uuid
+  nnzApprovedByName         String?             @map("nnz_approved_by_name") @db.VarChar(120)
+  /// Set while Nissan has stopped this approved dealership from buying.
+  purchasingStoppedAt       DateTime?           @map("purchasing_stopped_at") @db.Timestamptz(3)
+  purchasingStoppedByUserId String?             @map("purchasing_stopped_by_user_id") @db.Uuid
+  purchasingStoppedByName   String?             @map("purchasing_stopped_by_name") @db.VarChar(120)
+  purchasingStopReason      String?             @map("purchasing_stop_reason") @db.VarChar(500)
+  createdAt                 DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                 DateTime            @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  users User[]
-  files StoredFile[]
+  users         User[]
+  files         StoredFile[]
+  soldVehicles  Vehicle[]      @relation("SoldToDealer")
+  purchases     Purchase[]
+  notifications Notification[]
 
+  @@index([status])
   @@map("dealers")
 }
 
@@ -77,33 +126,38 @@ model User {
   passwordChangedAt DateTime?  @map("password_changed_at") @db.Timestamptz(3)
   failedLoginCount  Int        @default(0) @map("failed_login_count")
   lockedUntil       DateTime?  @map("locked_until") @db.Timestamptz(3)
-  /// When TOTP was confirmed. Lives here (not on mfa_factors) so a user's MFA
-  /// status is readable without exposing the secret-bearing table.
+  /// Legacy: when TOTP was confirmed. Unused since sign-in moved to emailed codes.
   mfaEnabledAt      DateTime?  @map("mfa_enabled_at") @db.Timestamptz(3)
   lastLoginAt       DateTime?  @map("last_login_at") @db.Timestamptz(3)
   createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt         DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  dealer        Dealer?           @relation(fields: [dealerId], references: [id], onDelete: Restrict)
-  mfaFactor     MfaFactor?
-  recoveryCodes MfaRecoveryCode[]
-  sessions      Session[]
-  challenges    AuthChallenge[]
-  files         StoredFile[]
+  dealer            Dealer?                  @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  mfaFactor         MfaFactor?
+  recoveryCodes     MfaRecoveryCode[]
+  sessions          Session[]
+  challenges        AuthChallenge[]
+  files             StoredFile[]
+  fileUploadIntents FileUploadIntent[]
+  photoQueueEntries VehiclePhotoQueueEntry[]
+  photoUploadLogs   VehiclePhotoUploadLog[]
+  importBatches     VehicleImportBatch[]
+  purchases         Purchase[]
+  notificationReads NotificationRead[]
 
   @@index([dealerId])
   @@map("users")
 }
 
-/// One TOTP factor per user. Enrolment is pending until users.mfa_enabled_at is set.
-/// Readable only by the SYSTEM scope (authentication flows).
+/// Legacy: TOTP factors. Unused since sign-in moved to emailed codes; kept until
+/// a later migration drops it. Readable only by the SYSTEM scope.
 model MfaFactor {
-  userId           String    @id @map("user_id") @db.Uuid
+  userId           String   @id @map("user_id") @db.Uuid
   /// AES-256-GCM ciphertext of the base32 TOTP secret, bound to user_id as AAD.
-  secretCiphertext String    @map("secret_ciphertext") @db.VarChar(512)
+  secretCiphertext String   @map("secret_ciphertext") @db.VarChar(512)
   /// Last accepted RFC 6238 time step — a code can never be replayed.
-  lastUsedTimeStep Int?      @map("last_used_time_step")
-  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastUsedTimeStep Int?     @map("last_used_time_step")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -131,16 +185,16 @@ model MfaRecoveryCode {
 /// A signed-in device. Access tokens carry its id (`sid`) and are rejected
 /// as soon as the session is revoked — logout takes effect immediately.
 model Session {
-  id           String    @id @default(uuid(7)) @db.Uuid
-  userId       String    @map("user_id") @db.Uuid
-  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
-  lastActiveAt DateTime  @default(now()) @map("last_active_at") @db.Timestamptz(3)
+  id            String    @id @default(uuid(7)) @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastActiveAt  DateTime  @default(now()) @map("last_active_at") @db.Timestamptz(3)
   /// Absolute expiry; idle expiry is derived from last_active_at.
-  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(3)
-  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz(3)
-  revokedReason String?  @map("revoked_reason") @db.VarChar(64)
-  ipAddress    String?   @map("ip_address") @db.VarChar(45)
-  userAgent    String?   @map("user_agent") @db.VarChar(256)
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(3)
+  revokedReason String?   @map("revoked_reason") @db.VarChar(64)
+  ipAddress     String?   @map("ip_address") @db.VarChar(45)
+  userAgent     String?   @map("user_agent") @db.VarChar(256)
 
   user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
   refreshTokens RefreshToken[]
@@ -168,14 +222,16 @@ model RefreshToken {
 }
 
 enum ChallengePurpose {
-  /// Password verified; waiting for a TOTP / recovery code.
+  /// Password verified; the opaque token the client holds while it waits for the emailed sign-in code.
   MFA_VERIFY
-  /// Password verified; user must enrol a TOTP factor before a session is issued.
+  /// Legacy (TOTP enrolment). No longer issued.
   MFA_ENROLL
   /// Emailed 6-digit code for password reset / account activation.
   PASSWORD_RESET_OTP
   /// Issued after the OTP is verified; authorises setting a new password.
   PASSWORD_RESET
+  /// Emailed 6-digit sign-in code, sent after the password is verified on every sign-in.
+  LOGIN_OTP
 }
 
 model AuthChallenge {
@@ -194,6 +250,471 @@ model AuthChallenge {
   @@index([userId, purpose])
   @@index([expiresAt])
   @@map("auth_challenges")
+}
+
+// ---------------------------------------------------------------------------
+// Programme settings (pricing, Component C centres/rates, confirmation recipients)
+// ---------------------------------------------------------------------------
+
+model ProgrammeSettings {
+  id               Int      @id @default(1)
+  pricingConfig    Json     @map("pricing_config")
+  componentCConfig Json     @map("component_c_config")
+  emailConfig      Json     @map("email_config")
+  listingHours     Int      @default(72) @map("listing_hours")
+  termsVersion     String   @default("v1.1 (Dec 2026)") @map("terms_version") @db.VarChar(64)
+  updatedByUserId  String?  @map("updated_by_user_id") @db.Uuid
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("programme_settings")
+}
+
+// ---------------------------------------------------------------------------
+// Vehicles & 72-hour Buy Now listings
+// ---------------------------------------------------------------------------
+
+enum VehicleStatus {
+  DRAFT
+  AVAILABLE
+  SOLD
+  WITHDRAWN
+}
+
+model Vehicle {
+  id                 String        @id @default(uuid(7)) @db.Uuid
+  stockId            String        @map("stock_id") @db.VarChar(64)
+  vinChassis         String        @map("vin_chassis") @db.VarChar(64)
+  make               String        @default("Nissan") @db.VarChar(64)
+  model              String        @db.VarChar(120)
+  grade              String        @db.VarChar(120)
+  year               Int
+  odometerKm         Int           @map("odometer_km")
+  odometerUnit       String        @default("km") @map("odometer_unit") @db.VarChar(8)
+  transmission       String?       @db.VarChar(32)
+  color              String        @db.VarChar(64)
+  fuelType           String        @map("fuel_type") @db.VarChar(32)
+  driveType          String?       @map("drive_type") @db.VarChar(32)
+  engineCc           Int?          @map("engine_cc")
+  fuelEconomy        String?       @map("fuel_economy") @db.VarChar(64)
+  /// Optional in the NFS Japan vehicle file; vehicles entered by hand always have one.
+  auctionGrade       String?       @map("auction_grade") @db.VarChar(8)
+  interiorGrade      String?       @map("interior_grade") @db.VarChar(4)
+  exteriorGrade      String?       @map("exterior_grade") @db.VarChar(4)
+  /// NPS vehicle sheet fields.
+  lotNo              String?       @map("lot_no") @db.VarChar(32)
+  modelCode          String?       @map("model_code") @db.VarChar(64)
+  doors              Int?          @db.SmallInt
+  meter              String?       @db.VarChar(64)
+  /// YYYY.MM (or YYYY); sets `year`.
+  firstRegistration  String?       @map("first_registration") @db.VarChar(7)
+  /// "Deregistered" or YYYY.MM.
+  inspectionExpiry   String?       @map("inspection_expiry") @db.VarChar(16)
+  welfareVehicle     String?       @map("welfare_vehicle") @db.VarChar(16)
+  vehicleHistory     String?       @map("vehicle_history") @db.VarChar(32)
+  /// Auction grade / condition as on the sheet, e.g. "3.5 CC"; `auctionGrade` is its first part.
+  auctionCondition   String?       @map("auction_condition") @db.VarChar(8)
+  remarks            String?       @db.VarChar(1000)
+  /// Internal Autohub note: never returned to dealers or Heiwa Auto.
+  memo               String?       @db.VarChar(2000)
+  overallCondition   String?       @map("overall_condition") @db.VarChar(120)
+  conditionSummary   String?       @map("condition_summary") @db.VarChar(1000)
+  inspectionDate     DateTime?     @map("inspection_date") @db.Date
+  conditionReportUrl String?       @map("condition_report_url") @db.VarChar(500)
+  location           String        @db.VarChar(200)
+  japanLocation      String        @map("japan_location") @db.VarChar(100)
+  knownDefects       String[]      @default([]) @map("known_defects")
+  carCostJPY         Int           @map("car_cost_jpy")
+  stockReference     String?       @map("stock_reference") @db.VarChar(64)
+  /// NFS Japan vehicle file fields (Hatchback, Sedan, SUV, Wagon, MPV, Van, Ute, Kei).
+  bodyType           String?       @map("body_type") @db.VarChar(16)
+  /// Yard or bay in Japan where the vehicle is held.
+  yardLocation       String?       @map("yard_location") @db.VarChar(200)
+  /// NFS Japan's own reference for the vehicle.
+  nfsReference       String?       @map("nfs_reference") @db.VarChar(64)
+  /// The shared-drive batch that last created or updated this vehicle; null for vehicles entered by hand.
+  importBatchId      String?       @map("import_batch_id") @db.Uuid
+  /// Set when an import loaded the vehicle but wants an admin to check it (e.g. photo_count does
+  /// not match the photos supplied); cleared once checked.
+  importFlag         String?       @map("import_flag") @db.VarChar(200)
+  status             VehicleStatus @default(DRAFT)
+  publishedAt        DateTime?     @map("published_at") @db.Timestamptz(3)
+  listingExpiresAt   DateTime?     @map("listing_expires_at") @db.Timestamptz(3)
+  withdrawnAutomatic Boolean?      @map("withdrawn_automatic")
+  withdrawalReason   String?       @map("withdrawal_reason") @db.VarChar(500)
+  withdrawnAt        DateTime?     @map("withdrawn_at") @db.Timestamptz(3)
+  withdrawnBy        String?       @map("withdrawn_by") @db.VarChar(120)
+  soldAt             DateTime?     @map("sold_at") @db.Timestamptz(3)
+  soldToDealerId     String?       @map("sold_to_dealer_id") @db.Uuid
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  soldToDealer        Dealer?                     @relation("SoldToDealer", fields: [soldToDealerId], references: [id], onDelete: Restrict)
+  importBatch         VehicleImportBatch?         @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
+  images              VehicleImage[]
+  charges             VehicleCharge[]
+  documents           VehicleDocument[]
+  purchase            Purchase?
+  photoUploadLogItems VehiclePhotoUploadLogItem[]
+  importIssues        VehicleImportIssue[]
+
+  @@index([status, listingExpiresAt])
+  @@index([soldToDealerId])
+  @@index([japanLocation])
+  @@index([importBatchId])
+  @@map("vehicles")
+}
+
+model VehicleImage {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  vehicleId    String   @map("vehicle_id") @db.Uuid
+  sortOrder    Int      @default(0) @map("sort_order")
+  storedFileId String?  @map("stored_file_id") @db.Uuid
+  externalUrl  String?  @map("external_url") @db.VarChar(1000)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  vehicle    Vehicle     @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  storedFile StoredFile? @relation(fields: [storedFileId], references: [id], onDelete: Restrict)
+
+  @@index([vehicleId, sortOrder])
+  @@index([storedFileId])
+  @@map("vehicle_images")
+}
+
+/// Photos uploaded for a chassis / VIN that no vehicle has yet. When a vehicle with the
+/// same compact chassis key is created or updated, the photos move onto it and the entry
+/// is deleted. Admin-only (RLS).
+model VehiclePhotoQueueEntry {
+  id            String   @id @default(uuid(7)) @db.Uuid
+  /// Uppercase A–Z / 0–9 only, e.g. "1G1Y92D35R5603382". One entry per key.
+  chassisKey    String   @unique @map("chassis_key") @db.VarChar(64)
+  /// The chassis / VIN as the admin's archive or folder named it.
+  displayKey    String   @map("display_key") @db.VarChar(64)
+  archiveName   String   @map("archive_name") @db.VarChar(255)
+  savedByUserId String   @map("saved_by_user_id") @db.Uuid
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  savedBy User                    @relation(fields: [savedByUserId], references: [id], onDelete: Restrict)
+  files   VehiclePhotoQueueFile[]
+
+  @@map("vehicle_photo_queue_entries")
+}
+
+model VehiclePhotoQueueFile {
+  id           String @id @default(uuid(7)) @db.Uuid
+  entryId      String @map("entry_id") @db.Uuid
+  storedFileId String @map("stored_file_id") @db.Uuid
+  sortOrder    Int    @default(0) @map("sort_order")
+
+  entry      VehiclePhotoQueueEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  storedFile StoredFile             @relation(fields: [storedFileId], references: [id], onDelete: Restrict)
+
+  @@unique([entryId, storedFileId])
+  @@index([storedFileId])
+  @@map("vehicle_photo_queue_files")
+}
+
+/// History of bulk-image upload batches (up to 5 chassis .zip files each), as the admin's
+/// browser reported them after uploading. Append-only; admin-only (RLS).
+model VehiclePhotoUploadLog {
+  id               String   @id @default(uuid(7)) @db.Uuid
+  startedAt        DateTime @map("started_at") @db.Timestamptz(3)
+  completedAt      DateTime @map("completed_at") @db.Timestamptz(3)
+  uploadedByUserId String   @map("uploaded_by_user_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  uploadedBy User                        @relation(fields: [uploadedByUserId], references: [id], onDelete: Restrict)
+  items      VehiclePhotoUploadLogItem[]
+
+  @@index([uploadedByUserId])
+  @@map("vehicle_photo_upload_logs")
+}
+
+/// One .zip in an upload batch. `result`: ATTACHED | WAITING | NO_NEW | EMPTY.
+model VehiclePhotoUploadLogItem {
+  id         String    @id @default(uuid(7)) @db.Uuid
+  logId      String    @map("log_id") @db.Uuid
+  sortOrder  Int       @map("sort_order")
+  fileName   String    @map("file_name") @db.VarChar(255)
+  chassis    String    @db.VarChar(64)
+  result     String    @db.VarChar(16)
+  photos     Int
+  added      Int
+  ignored    Int
+  vehicleId  String?   @map("vehicle_id") @db.Uuid
+  reason     String?   @db.VarChar(200)
+  uploadedAt DateTime? @map("uploaded_at") @db.Timestamptz(3)
+  /// [{ name, storedFileId | null, existing }]: every image extracted from the .zip.
+  images     Json      @default("[]")
+
+  log     VehiclePhotoUploadLog @relation(fields: [logId], references: [id], onDelete: Cascade)
+  vehicle Vehicle?              @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+
+  @@index([logId, sortOrder])
+  @@index([vehicleId])
+  @@map("vehicle_photo_upload_log_items")
+}
+
+// ---------------------------------------------------------------------------
+// NFS Japan shared-drive imports (vehicle data file + photo zip per batch folder)
+// ---------------------------------------------------------------------------
+
+enum VehicleImportBatchStatus {
+  /// Picked up from Incoming and being loaded.
+  PROCESSING
+  /// Loaded; some vehicles or photos may still have been rejected (see the issues).
+  COMPLETED
+  /// The whole batch was refused (bad columns, duplicate chassis …); nothing was loaded.
+  REJECTED
+  /// Processing stopped on an unexpected error; safe to retry.
+  FAILED
+}
+
+enum VehicleImportIssueScope {
+  BATCH
+  VEHICLE
+  PHOTO
+}
+
+enum VehicleImportIssueOutcome {
+  /// Not loaded.
+  REJECTED
+  /// Loaded, but flagged for an admin to check.
+  FLAGGED
+}
+
+/// One batch folder (e.g. 2026-12-16_B01) from the shared drive's Incoming folder. Admin-only (RLS).
+model VehicleImportBatch {
+  id               String                   @id @default(uuid(7)) @db.Uuid
+  /// Folder name: upload date, underscore, B + two-digit number; one row per folder ever processed.
+  batchName        String                   @unique @map("batch_name") @db.VarChar(32)
+  status           VehicleImportBatchStatus @default(PROCESSING)
+  /// Vehicle rows in the CSV (0 when the file could not be read).
+  vehicleRows      Int                      @default(0) @map("vehicle_rows")
+  vehiclesCreated  Int                      @default(0) @map("vehicles_created")
+  vehiclesUpdated  Int                      @default(0) @map("vehicles_updated")
+  vehiclesRejected Int                      @default(0) @map("vehicles_rejected")
+  vehiclesFlagged  Int                      @default(0) @map("vehicles_flagged")
+  photosReceived   Int                      @default(0) @map("photos_received")
+  photosLoaded     Int                      @default(0) @map("photos_loaded")
+  photosRejected   Int                      @default(0) @map("photos_rejected")
+  /// Unused since imports run from the portal (the report is downloaded from the API instead).
+  reportFileName   String?                  @map("report_file_name") @db.VarChar(255)
+  /// The admin who ran the import from the portal (null only for rows from before that).
+  startedByUserId  String?                  @map("started_by_user_id") @db.Uuid
+  startedAt        DateTime                 @default(now()) @map("started_at") @db.Timestamptz(3)
+  completedAt      DateTime?                @map("completed_at") @db.Timestamptz(3)
+
+  startedBy User?                @relation(fields: [startedByUserId], references: [id], onDelete: Restrict)
+  issues    VehicleImportIssue[]
+  vehicles  Vehicle[]
+
+  @@index([status, startedAt])
+  @@index([startedByUserId])
+  @@map("vehicle_import_batches")
+}
+
+/// A problem found in a batch, as listed in its report. Append-only; admin-only (RLS).
+model VehicleImportIssue {
+  id            String                    @id @default(uuid(7)) @db.Uuid
+  batchId       String                    @map("batch_id") @db.Uuid
+  sortOrder     Int                       @map("sort_order")
+  scope         VehicleImportIssueScope
+  outcome       VehicleImportIssueOutcome
+  /// CSV line (header = 1) for vehicle and batch issues.
+  line          Int?
+  chassisNumber String?                   @map("chassis_number") @db.VarChar(64)
+  /// Photo or zip file name for photo issues.
+  fileName      String?                   @map("file_name") @db.VarChar(255)
+  /// CSV column the problem is in, when it is one column.
+  columnName    String?                   @map("column_name") @db.VarChar(64)
+  message       String                    @db.VarChar(500)
+  /// The vehicle a FLAGGED issue belongs to.
+  vehicleId     String?                   @map("vehicle_id") @db.Uuid
+  createdAt     DateTime                  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  batch   VehicleImportBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  vehicle Vehicle?           @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+
+  @@index([batchId, sortOrder])
+  @@index([vehicleId])
+  @@map("vehicle_import_issues")
+}
+
+model VehicleCharge {
+  id        String  @id @default(uuid(7)) @db.Uuid
+  vehicleId String  @map("vehicle_id") @db.Uuid
+  label     String  @db.VarChar(160)
+  amountNzd Decimal @map("amount_nzd") @db.Decimal(12, 2)
+  sortOrder Int     @default(0) @map("sort_order")
+
+  vehicle Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@index([vehicleId, sortOrder])
+  @@map("vehicle_charges")
+}
+
+model VehicleDocument {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  vehicleId    String   @map("vehicle_id") @db.Uuid
+  name         String   @db.VarChar(255)
+  docType      String   @map("doc_type") @db.VarChar(64)
+  storedFileId String?  @map("stored_file_id") @db.Uuid
+  externalUrl  String?  @map("external_url") @db.VarChar(1000)
+  sizeLabel    String?  @map("size_label") @db.VarChar(32)
+  uploadedAt   DateTime @default(now()) @map("uploaded_at") @db.Timestamptz(3)
+
+  vehicle    Vehicle     @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  storedFile StoredFile? @relation(fields: [storedFileId], references: [id], onDelete: Restrict)
+
+  @@index([vehicleId])
+  @@index([storedFileId])
+  @@map("vehicle_documents")
+}
+
+// ---------------------------------------------------------------------------
+// Purchases & 6-step tracking
+// ---------------------------------------------------------------------------
+
+enum FulfilmentMethod {
+  SELF_COLLECTION
+  AUTOHUB_DELIVERY
+}
+
+enum PurchaseStatus {
+  PURCHASE_CONFIRMED
+  EXPORT_PREPARATION
+  VESSEL_BOOKED
+  ARRIVED_NZ
+  AT_COMPLIANCE
+  READY_FOR_COLLECTION_DELIVERY
+}
+
+enum PurchaseDocumentType {
+  AUCTION_SHEET
+  EXPORT_CERTIFICATE
+  BILL_OF_LADING
+  COMPLIANCE_CERTIFICATE
+  INVOICE_A_B
+  INVOICE_C
+  OTHER
+}
+
+model Purchase {
+  id                String           @id @default(uuid(7)) @db.Uuid
+  purchaseNumber    String           @unique @map("purchase_number") @db.VarChar(32)
+  vehicleId         String           @unique @map("vehicle_id") @db.Uuid
+  dealerId          String           @map("dealer_id") @db.Uuid
+  purchasedByUserId String           @map("purchased_by_user_id") @db.Uuid
+  purchasedAt       DateTime         @default(now()) @map("purchased_at") @db.Timestamptz(3)
+  priceSnapshot     Json             @map("price_snapshot")
+  componentC        Json             @map("component_c")
+  fulfilment        FulfilmentMethod
+  deliveryAddress   String           @map("delivery_address") @db.VarChar(300)
+  termsVersion      String           @map("terms_version") @db.VarChar(64)
+  status            PurchaseStatus   @default(PURCHASE_CONFIRMED)
+  vesselName        String?          @map("vessel_name") @db.VarChar(160)
+  voyageNumber      String?          @map("voyage_number") @db.VarChar(64)
+  etaDate           DateTime?        @map("eta_date") @db.Date
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  vehicle       Vehicle              @relation(fields: [vehicleId], references: [id], onDelete: Restrict)
+  dealer        Dealer               @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  purchasedBy   User                 @relation(fields: [purchasedByUserId], references: [id], onDelete: Restrict)
+  statusHistory PurchaseStatusStep[]
+  documents     PurchaseDocument[]
+
+  @@index([dealerId, purchasedAt])
+  @@index([status])
+  @@map("purchases")
+}
+
+model PurchaseStatusStep {
+  id              String         @id @default(uuid(7)) @db.Uuid
+  purchaseId      String         @map("purchase_id") @db.Uuid
+  stepOrder       Int            @map("step_order")
+  status          PurchaseStatus
+  label           String         @db.VarChar(100)
+  completedAt     DateTime?      @map("completed_at") @db.Timestamptz(3)
+  notes           String?        @db.VarChar(1000)
+  updatedBy       String?        @map("updated_by") @db.VarChar(120)
+  updatedByUserId String?        @map("updated_by_user_id") @db.Uuid
+
+  purchase Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+
+  @@unique([purchaseId, status])
+  @@index([purchaseId, stepOrder])
+  @@map("purchase_status_steps")
+}
+
+model PurchaseDocument {
+  id               String               @id @default(uuid(7)) @db.Uuid
+  purchaseId       String               @map("purchase_id") @db.Uuid
+  storedFileId     String               @map("stored_file_id") @db.Uuid
+  name             String               @db.VarChar(255)
+  docType          PurchaseDocumentType @map("doc_type")
+  uploadedByUserId String               @map("uploaded_by_user_id") @db.Uuid
+  uploadedByName   String               @map("uploaded_by_name") @db.VarChar(120)
+  uploadedAt       DateTime             @default(now()) @map("uploaded_at") @db.Timestamptz(3)
+
+  purchase   Purchase   @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  storedFile StoredFile @relation(fields: [storedFileId], references: [id], onDelete: Restrict)
+
+  @@index([purchaseId])
+  @@index([storedFileId])
+  @@map("purchase_documents")
+}
+
+// ---------------------------------------------------------------------------
+// In-app notifications
+// ---------------------------------------------------------------------------
+
+enum NotificationType {
+  STOCK_NEW
+  LISTING_EXPIRED
+  PURCHASE_CONFIRMED
+  STATUS_UPDATED
+  DOCUMENT_ADDED
+  DEALER_APPLICATION
+  DEALER_APPROVED
+  DEALER_RETURNED
+  DEALER_REJECTED
+  DEALER_PURCHASING_STOPPED
+  DEALER_PURCHASING_RESUMED
+}
+
+model Notification {
+  id          String           @id @default(uuid(7)) @db.Uuid
+  type        NotificationType
+  title       String           @db.VarChar(160)
+  description String           @db.VarChar(500)
+  /// NULL targets all roles.
+  targetRole  UserRole?        @map("target_role")
+  /// NULL targets all dealerships matching `targetRole`.
+  dealerId    String?          @map("dealer_id") @db.Uuid
+  linkUrl     String?          @map("link_url") @db.VarChar(255)
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  dealer Dealer?            @relation(fields: [dealerId], references: [id], onDelete: Cascade)
+  reads  NotificationRead[]
+
+  @@index([createdAt])
+  @@index([dealerId])
+  @@map("notifications")
+}
+
+model NotificationRead {
+  notificationId String   @map("notification_id") @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  readAt         DateTime @default(now()) @map("read_at") @db.Timestamptz(3)
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([notificationId, userId])
+  @@index([userId])
+  @@map("notification_reads")
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +763,8 @@ enum FileStatus {
 
 model StoredFile {
   id           String     @id @default(uuid(7)) @db.Uuid
-  ownerUserId  String     @map("owner_user_id") @db.Uuid
+  /// The uploading user; null for files the system stored itself (shared-drive imports).
+  ownerUserId  String?    @map("owner_user_id") @db.Uuid
   dealerId     String?    @map("dealer_id") @db.Uuid
   status       FileStatus @default(PENDING_SCAN)
   container    String     @db.VarChar(63)
@@ -251,17 +773,59 @@ model StoredFile {
   originalName String     @map("original_name") @db.VarChar(255)
   contentType  String     @map("content_type") @db.VarChar(100)
   sizeBytes    Int        @map("size_bytes")
-  /// SHA-256 of the stored (sanitised) bytes, hex.
+  /// SHA-256 of the stored bytes, hex (sanitised bytes for uploads through the API; the browser's
+  /// bytes, as checked, for direct uploads).
   sha256       String     @db.Char(64)
+  /// Pixel size as displayed (EXIF orientation applied); images only, null for documents.
+  imageWidth   Int?       @map("image_width")
+  imageHeight  Int?       @map("image_height")
   scannedAt    DateTime?  @map("scanned_at") @db.Timestamptz(3)
   createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  owner  User    @relation(fields: [ownerUserId], references: [id], onDelete: Restrict)
-  dealer Dealer? @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  owner             User?                   @relation(fields: [ownerUserId], references: [id], onDelete: Restrict)
+  dealer            Dealer?                 @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  vehicleImages     VehicleImage[]
+  photoQueueFiles   VehiclePhotoQueueFile[]
+  vehicleDocuments  VehicleDocument[]
+  purchaseDocuments PurchaseDocument[]
+  release           StoredFileRelease?
 
   @@index([ownerUserId])
   @@index([dealerId])
   @@map("stored_files")
+}
+
+enum FileUploadIntentOutcome {
+  /// Checked and recorded as the stored file with the same id.
+  STORED
+  /// Missing, too large or not an accepted image; the blob was deleted.
+  REJECTED
+}
+
+/// A direct-to-storage upload the server has signed: the browser PUTs the bytes to `blob_name`
+/// with a short-lived create-only SAS, then asks the server to check them. On success a
+/// `stored_files` row with the same id is written. Owner-only (RLS); purged by the maintenance job.
+model FileUploadIntent {
+  id                  String                   @id @default(uuid(7)) @db.Uuid
+  ownerUserId         String                   @map("owner_user_id") @db.Uuid
+  container           String                   @db.VarChar(63)
+  blobName            String                   @unique @map("blob_name") @db.VarChar(255)
+  /// Sanitised display name from the browser. Never used to build storage paths.
+  originalName        String                   @map("original_name") @db.VarChar(255)
+  declaredContentType String                   @map("declared_content_type") @db.VarChar(100)
+  declaredSizeBytes   Int                      @map("declared_size_bytes")
+  /// The upload SAS stops working at this time.
+  expiresAt           DateTime                 @map("expires_at") @db.Timestamptz(3)
+  completedAt         DateTime?                @map("completed_at") @db.Timestamptz(3)
+  outcome             FileUploadIntentOutcome?
+  rejectionReason     String?                  @map("rejection_reason") @db.VarChar(200)
+  createdAt           DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  owner User @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+
+  @@index([ownerUserId, createdAt])
+  @@index([expiresAt])
+  @@map("file_upload_intents")
 }
 
 // ---------------------------------------------------------------------------
@@ -284,8 +848,8 @@ model RateLimitBucket {
 
 /// Emails are written here inside the business transaction and delivered by
 /// MailOutboxWorker, so a request never waits on (or fails because of) the
-/// mail provider. The whole message (recipient, subject, body — which may hold
-/// a one-time code) is AES-256-GCM encrypted, bound to the row id.
+/// mail provider. The whole message (recipient, subject, cc, text, html) is
+/// AES-256-GCM encrypted, bound to the row id.
 model MailOutbox {
   id                String    @id @db.Uuid
   payloadCiphertext String    @map("payload_ciphertext")
@@ -300,4 +864,41 @@ model MailOutbox {
 
   @@index([nextAttemptAt])
   @@map("mail_outbox")
+}
+
+/// Replay protection for POST routes marked @Idempotent(): the first response to an
+/// `Idempotency-Key` is stored (encrypted) and replayed to retries for 24 h.
+model IdempotencyKey {
+  id                 String    @id @default(uuid(7)) @db.Uuid
+  /// "POST /purchases/buy-now" etc.
+  scope              String    @db.VarChar(80)
+  /// The caller's user id, or "public" on unauthenticated routes (registration).
+  owner              String    @db.VarChar(64)
+  key                String    @db.VarChar(128)
+  /// SHA-256 of the request body: a reused key with a different body is refused.
+  requestHash        String    @map("request_hash") @db.Char(64)
+  /// IN_PROGRESS | COMPLETED
+  state              String    @db.VarChar(16)
+  responseStatus     Int?      @map("response_status")
+  responseCiphertext String?   @map("response_ciphertext")
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt          DateTime  @map("expires_at") @db.Timestamptz(3)
+  completedAt        DateTime? @map("completed_at") @db.Timestamptz(3)
+
+  @@unique([scope, owner, key])
+  @@index([expiresAt])
+  @@map("idempotency_keys")
+}
+
+/// Files given up by the feature that held them (queued vehicle photos whose queue entry was
+/// removed or consumed). The maintenance job deletes the file and its blob a day later, unless
+/// something references it by then. Admin/SYSTEM only.
+model StoredFileRelease {
+  storedFileId String   @id @map("stored_file_id") @db.Uuid
+  releasedAt   DateTime @default(now()) @map("released_at") @db.Timestamptz(3)
+
+  storedFile StoredFile @relation(fields: [storedFileId], references: [id], onDelete: Cascade)
+
+  @@index([releasedAt])
+  @@map("stored_file_releases")
 }

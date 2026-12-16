@@ -16,8 +16,12 @@ export default defineConfig({
     root: './',
     include: ['test/**/*.e2e-spec.ts'],
     fileParallelism: false,
-    testTimeout: 30_000,
-    hookTimeout: 60_000,
+    // Sized for a remote Neon dev branch, where every query pays the network round trip:
+    // the slowest tests (admin MFA reset, concurrent Buy Now) take 30–50 s there.
+    // A test that hits the limit leaves requests in flight when afterAll closes the
+    // pool, which then shows up as "Connection terminated" or 503 noise in the log.
+    testTimeout: 120_000,
+    hookTimeout: 120_000,
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],

@@ -2,14 +2,16 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { generate } from 'otplib';
 import pg from 'pg';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module.js';
 import { configureApp } from '../../src/bootstrap/configure-app.js';
 import { PasswordHasher } from '../../src/modules/auth/password/password-hasher.service.js';
 import { REFRESH_COOKIE_NAME } from '../../src/modules/auth/refresh-cookie.js';
+import { FieldEncryption } from '../../src/common/crypto/field-encryption.service.js';
+import { DatabaseService } from '../../src/database/database.service.js';
 import { MailOutboxWorker } from '../../src/modules/mail/mail-outbox.worker.js';
+import { outboxAad } from '../../src/modules/mail/mail.service.js';
 import { MailTransport, type MailMessage } from '../../src/modules/mail/mail-transport.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
@@ -32,12 +34,12 @@ export class CapturingMailer extends MailTransport {
 }
 
 export type UserRoleName =
-  | 'DEALER_APPLICANT'
-  | 'DEALER_USER'
-  | 'DEALER_ADMIN'
+  | 'DEALER'
   | 'AUTOHUB_ADMIN'
-  | 'NISSAN_JAPAN'
-  | 'READONLY_AUDITOR';
+  | 'HEIWA_AUTO'
+  | 'READONLY_AUDITOR'
+  | 'NISSAN_FINANCIAL_SERVICES'
+  | 'NISSAN_NZ';
 
 export interface TestUser {
   id: string;
@@ -50,8 +52,6 @@ export interface TestUser {
 export interface SignedInUser extends TestUser {
   accessToken: string;
   refreshCookie: string;
-  totpSecret: string;
-  recoveryCodes: string[];
 }
 
 /**
@@ -74,7 +74,7 @@ export class TestApp {
     configureApp(this.app);
     await this.app.init();
 
-    this.owner = new pg.Pool({ connectionString: process.env['MIGRATION_DATABASE_URL'], max: 2 });
+    this.owner = new pg.Pool({ connectionString: process.env['DATABASE_URL'], max: 2 });
     await this.resetRateLimits();
     return this;
   }
@@ -99,13 +99,51 @@ export class TestApp {
     return this.mailer.sent;
   }
 
-  /** The latest 6-digit code emailed to `email`, after delivering the outbox. */
+  /** The database clock, for `queuedMailSince` cut-offs that a skewed local clock cannot break. */
+  async dbNow(): Promise<Date> {
+    return (await this.owner.query<{ now: Date }>('SELECT now() AS now')).rows[0]!.now;
+  }
+
+  /**
+   * Every message queued since `since`, read from the outbox itself (decrypted), whether or not it
+   * was delivered yet. E2E files run in parallel and each has a worker draining the shared outbox,
+   * so a message may be delivered by another file's worker and never reach this file's mailer.
+   */
+  async queuedMailSince(since: Date): Promise<MailMessage[]> {
+    const encryption = this.app.get(FieldEncryption);
+    const rows = await this.app
+      .get(DatabaseService)
+      .asSystem((tx) =>
+        tx.mailOutbox.findMany({ where: { createdAt: { gte: since } }, select: { id: true, payloadCiphertext: true } }),
+      );
+    return rows.map((row) => JSON.parse(encryption.decrypt(row.payloadCiphertext, outboxAad(row.id))) as MailMessage);
+  }
+
+  /**
+   * The latest 6-digit code emailed to `email`. Read from the outbox (see queuedMailSince), so it
+   * does not matter which e2e file's worker delivered it; the outbox is drained first as before.
+   */
   async mailedCodeFor(email: string): Promise<string> {
     await this.deliverMail();
+    const encryption = this.app.get(FieldEncryption);
+    const rows = await this.app.get(DatabaseService).asSystem((tx) =>
+      tx.mailOutbox.findMany({
+        where: { createdAt: { gte: new Date(Date.now() - 60 * 60_000) } },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, payloadCiphertext: true },
+      }),
+    );
+    for (const row of rows) {
+      const message = JSON.parse(encryption.decrypt(row.payloadCiphertext, outboxAad(row.id))) as MailMessage;
+      const code = message.to === email ? message.text.match(/\b(\d{6})\b/)?.[1] : undefined;
+      if (code) return code;
+    }
     return this.mailer.lastCodeFor(email);
   }
 
-  async createDealer(status: 'APPROVED' | 'SUSPENDED' | 'PENDING_APPROVAL' = 'APPROVED'): Promise<string> {
+  async createDealer(
+    status: 'APPROVED' | 'SUSPENDED' | 'PENDING_APPROVAL' | 'RETURNED_FOR_INFO' | 'REJECTED' = 'APPROVED',
+  ): Promise<string> {
     const id = randomUUID();
     await this.owner.query(
       'INSERT INTO dealers (id, dealer_code, legal_name, status, updated_at) VALUES ($1, $2, $3, $4, now())',
@@ -114,7 +152,7 @@ export class TestApp {
     return id;
   }
 
-  /** An ACTIVE user with a password and no MFA yet. */
+  /** An ACTIVE user with a password. */
   async createUser(role: UserRoleName, dealerId: string | null = null): Promise<TestUser> {
     const id = randomUUID();
     const email = `${role.toLowerCase()}.${id.slice(0, 8)}@test.autohub.local`;
@@ -127,23 +165,23 @@ export class TestApp {
     return { id, email, password: STRONG_PASSWORD, role, dealerId };
   }
 
-  /** Runs the real sign-in flow: password → mandatory MFA enrolment → session. */
-  async signIn(user: TestUser): Promise<SignedInUser> {
+  /** Password step only: emails a sign-in code and returns the pending sign-in's challenge token. */
+  async startSignIn(user: TestUser): Promise<string> {
     const login = await this.http().post('/api/v1/auth/login').send({ email: user.email, password: user.password }).expect(200);
-    const enrollment = await this.http()
-      .post('/api/v1/auth/mfa/enrollment')
-      .send({ challengeToken: login.body.challengeToken })
-      .expect(200);
-    const confirm = await this.http()
-      .post('/api/v1/auth/mfa/enrollment/confirm')
-      .send({ challengeToken: login.body.challengeToken, code: await generate({ secret: enrollment.body.secret }) })
+    return login.body.challengeToken as string;
+  }
+
+  /** Runs the real sign-in flow: password → code emailed → code verified → session. */
+  async signIn(user: TestUser): Promise<SignedInUser> {
+    const challengeToken = await this.startSignIn(user);
+    const verified = await this.http()
+      .post('/api/v1/auth/login/verify')
+      .send({ challengeToken, code: await this.mailedCodeFor(user.email) })
       .expect(200);
     return {
       ...user,
-      accessToken: confirm.body.accessToken,
-      refreshCookie: refreshCookieFrom(confirm.headers['set-cookie']),
-      totpSecret: enrollment.body.secret,
-      recoveryCodes: confirm.body.recoveryCodes,
+      accessToken: verified.body.accessToken,
+      refreshCookie: refreshCookieFrom(verified.headers['set-cookie']),
     };
   }
 }
@@ -154,9 +192,4 @@ export function refreshCookieFrom(setCookie: string | string[] | undefined): str
   const match = cookies.find((cookie) => cookie.startsWith(`${REFRESH_COOKIE_NAME}=`) && !cookie.startsWith(`${REFRESH_COOKIE_NAME}=;`));
   if (!match) throw new Error('No refresh cookie was set');
   return match.split(';')[0]!;
-}
-
-/** A TOTP code for a future 30-second step (each accepted step must be newer than the last). */
-export function totpForStep(secret: string, stepsAhead: number): Promise<string> {
-  return generate({ secret, epoch: Math.floor(Date.now() / 1000) + stepsAhead * 30 });
 }

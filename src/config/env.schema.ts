@@ -49,15 +49,6 @@ const postgresUrl = z
     message: 'must be a postgresql:// connection string',
   });
 
-const optionalBase64Pem = (label: 'PUBLIC KEY') =>
-  z
-    .string()
-    .optional()
-    .transform((value) => (value?.trim() ? Buffer.from(value.trim(), 'base64').toString('utf8') : undefined))
-    .refine((pem) => pem === undefined || pem.includes(`-----BEGIN ${label}-----`), {
-      message: `must be a base64-encoded PEM ${label.toLowerCase()}`,
-    });
-
 const optionalString = z
   .string()
   .optional()
@@ -74,32 +65,34 @@ export const envSchema = z
     FRONT_DOOR_ID: optionalString.pipe(z.uuid().optional()),
     API_DOCS_ENABLED: bool.default(false),
 
-    /** Least-privileged role for user-scoped requests (`autohub_app`). */
+    /** PostgreSQL connection string for Prisma runtime and migrations. */
     DATABASE_URL: postgresUrl,
     DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
-    /** Role that may use the SYSTEM scope (`autohub_auth`): sign-in flows, the auth guard, workers. */
-    AUTH_DATABASE_URL: postgresUrl,
-    AUTH_DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(100).default(5),
 
     JWT_PRIVATE_KEY: base64Pem('PRIVATE KEY'),
     JWT_PUBLIC_KEY: base64Pem('PUBLIC KEY'),
-    JWT_KEY_ID: z.string().regex(/^[\w.-]{1,64}$/),
-    /** Key rotation: the previous public key stays valid for verification until its tokens expire. */
-    JWT_PREVIOUS_PUBLIC_KEY: optionalBase64Pem('PUBLIC KEY'),
-    JWT_PREVIOUS_KEY_ID: optionalString.pipe(z.string().regex(/^[\w.-]{1,64}$/).optional()),
-    JWT_ISSUER: z.string().min(1),
-    JWT_AUDIENCE: z.string().min(1),
     ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
     SESSION_IDLE_TIMEOUT_MINUTES: z.coerce.number().int().min(5).max(1440).default(480),
     SESSION_ABSOLUTE_TIMEOUT_HOURS: z.coerce.number().int().min(1).max(720).default(24),
     COOKIE_SECURE: bool.default(true),
+    /**
+     * SameSite of the refresh cookie. `strict` (default) when the portal and the API share a site
+     * (e.g. portal.example.co.nz + api.example.co.nz, or the portal proxying /api). `none` only when
+     * they are on different sites; the auth routes still check the Origin header against
+     * CORS_ALLOWED_ORIGINS, so CSRF protection stays.
+     */
+    COOKIE_SAME_SITE: z.enum(['strict', 'lax', 'none']).default('strict'),
+    /**
+     * TEMPORARY, development only: every emailed code (sign-in and password reset) is this
+     * fixed 6-digit value instead of a random one. Remove once Azure mail (ACS) is available.
+     */
+    DEV_FIXED_OTP: optionalString.pipe(z.string().regex(/^\d{6}$/, { message: 'must be exactly 6 digits' }).optional()),
 
     PASSWORD_PEPPER: secretKey,
     TOKEN_HASH_KEY: secretKey,
     FIELD_ENCRYPTION_KEY: secretKey.refine((value) => Buffer.from(value, 'base64').length === 32, {
       message: 'must be exactly 32 bytes (AES-256), base64 encoded',
     }),
-    MFA_ISSUER: z.string().min(1).max(64).default('AutoHub'),
 
     AZURE_STORAGE_ACCOUNT_URL: optionalString.pipe(z.url({ protocol: /^https$/ }).optional()),
     AZURE_STORAGE_CONNECTION_STRING: optionalString,
@@ -110,7 +103,7 @@ export const envSchema = z
       .int()
       .min(1024)
       .max(50 * 1024 * 1024)
-      .default(10 * 1024 * 1024),
+      .default(15 * 1024 * 1024),
     MALWARE_SCAN_MODE: z.enum(['defender', 'dev-bypass']).default('defender'),
     /** Shared secret Event Grid sends (as a delivery header) with Defender scan results. */
     SCAN_WEBHOOK_SECRET: optionalString.pipe(secretKey.optional()),
@@ -147,22 +140,9 @@ export const envSchema = z
     if (env.MAIL_TRANSPORT === 'acs' && !env.ACS_ENDPOINT) {
       ctx.addIssue({ code: 'custom', path: ['ACS_ENDPOINT'], message: 'is required when MAIL_TRANSPORT=acs' });
     }
-    if (Boolean(env.JWT_PREVIOUS_PUBLIC_KEY) !== Boolean(env.JWT_PREVIOUS_KEY_ID)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['JWT_PREVIOUS_KEY_ID'],
-        message: 'set both JWT_PREVIOUS_PUBLIC_KEY and JWT_PREVIOUS_KEY_ID, or neither',
-      });
-    }
-    if (env.JWT_PREVIOUS_KEY_ID && env.JWT_PREVIOUS_KEY_ID === env.JWT_KEY_ID) {
-      ctx.addIssue({ code: 'custom', path: ['JWT_PREVIOUS_KEY_ID'], message: 'must differ from JWT_KEY_ID' });
-    }
-    if (env.AUTH_DATABASE_URL === env.DATABASE_URL) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['AUTH_DATABASE_URL'],
-        message: 'must connect as the autohub_auth role, not the same role as DATABASE_URL',
-      });
+
+    if (env.COOKIE_SAME_SITE === 'none' && !env.COOKIE_SECURE) {
+      ctx.addIssue({ code: 'custom', path: ['COOKIE_SAME_SITE'], message: 'none requires COOKIE_SECURE=true (browsers drop it otherwise)' });
     }
 
     if (env.NODE_ENV !== 'production') return;
@@ -174,11 +154,16 @@ export const envSchema = z
     forbidInProduction('MALWARE_SCAN_MODE', env.MALWARE_SCAN_MODE !== 'defender', 'must be "defender" in production');
     forbidInProduction('MAIL_TRANSPORT', env.MAIL_TRANSPORT === 'log', 'console mail is not allowed in production');
     forbidInProduction('COOKIE_SECURE', !env.COOKIE_SECURE, 'must be true in production');
+    forbidInProduction(
+      'CORS_ALLOWED_ORIGINS',
+      env.CORS_ALLOWED_ORIGINS.some((origin) => /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/.test(origin)),
+      'localhost origins are not allowed in production',
+    );
     forbidInProduction('API_DOCS_ENABLED', env.API_DOCS_ENABLED, 'API docs must not be exposed in production');
+    forbidInProduction('DEV_FIXED_OTP', Boolean(env.DEV_FIXED_OTP), 'a fixed sign-in code is not allowed in production');
     forbidInProduction('CORS_ALLOWED_ORIGINS', env.CORS_ALLOWED_ORIGINS.some((origin) => !origin.startsWith('https://')), 'production origins must use https');
     const lacksTls = (url: string) => !/[?&]sslmode=(require|verify-ca|verify-full)\b/.test(url);
     forbidInProduction('DATABASE_URL', lacksTls(env.DATABASE_URL), 'must enforce TLS (sslmode=require or stricter) in production');
-    forbidInProduction('AUTH_DATABASE_URL', lacksTls(env.AUTH_DATABASE_URL), 'must enforce TLS (sslmode=require or stricter) in production');
     forbidInProduction(
       'FRONT_DOOR_ID',
       !env.FRONT_DOOR_ID && env.TRUST_PROXY_HOPS === 0,

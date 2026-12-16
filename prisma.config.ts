@@ -9,9 +9,7 @@ if (existsSync('.env')) {
 /**
  * Prisma CLI configuration (migrations, generate).
  *
- * The CLI connects with the OWNER role over a direct connection
- * (MIGRATION_DATABASE_URL). The running application never uses this URL — it
- * connects as the least-privileged `autohub_app` role via DATABASE_URL.
+ * Uses the single DATABASE_URL configured for the application and CLI.
  */
 export default defineConfig({
   schema: 'prisma/schema.prisma',
@@ -19,7 +17,6 @@ export default defineConfig({
     path: 'prisma/migrations',
   },
   datasource: {
-    url: process.env['MIGRATION_DATABASE_URL'] ?? '',
-    shadowDatabaseUrl: process.env['SHADOW_DATABASE_URL'] || undefined,
+    url: process.env['DATABASE_URL'] ?? '',
   },
 });

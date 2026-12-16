@@ -22,8 +22,7 @@ export type RevocationReason =
   | 'password_changed'
   | 'password_reset'
   | 'refresh_token_reuse'
-  | 'user_suspended'
-  | 'mfa_reset';
+  | 'user_suspended';
 
 export type RotationResult =
   | { readonly kind: 'rotated'; readonly sessionId: string; readonly userId: string; readonly refreshToken: IssuedRefreshToken }

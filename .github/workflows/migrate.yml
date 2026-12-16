@@ -2,11 +2,10 @@
 # GitHub Environment's required reviewers.
 #
 # Needs, per GitHub Environment (Settings → Environments):
-#   secret  MIGRATION_DATABASE_URL  owner role, DIRECT (non-pooled) connection, sslmode=require
-#   var     MIGRATION_RUNNER        a runner that can reach the database
-#                                   (self-hosted in the VNet for a private endpoint)
+#   secret  DATABASE_URL      owner/migration connection string, sslmode=require
+#   var     MIGRATION_RUNNER  a runner that can reach the database
+#                             (self-hosted in the VNet for a private endpoint)
 #
-# The running app never holds owner credentials; only this job does.
 # Run it BEFORE rolling out an image that needs the new schema.
 name: Migrate database
 
@@ -45,10 +44,10 @@ jobs:
 
       - name: Show pending migrations
         env:
-          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: npx prisma migrate status || true
 
       - name: Apply migrations
         env:
-          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: npx prisma migrate deploy

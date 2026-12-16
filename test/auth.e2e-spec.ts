@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { refreshCookieFrom, STRONG_PASSWORD, TestApp, totpForStep, TRUSTED_ORIGIN } from './support/test-app.js';
+import { refreshCookieFrom, STRONG_PASSWORD, TestApp, TRUSTED_ORIGIN } from './support/test-app.js';
 
 describe('Authentication (e2e)', () => {
   const t = new TestApp();
@@ -52,35 +52,41 @@ describe('Authentication (e2e)', () => {
       expect(unknown.body.message).toBe(wrong.body.message);
     });
 
-    it('never issues a session for a password alone (MFA is mandatory)', async () => {
-      const user = await t.createUser('NISSAN_JAPAN');
+    it('never issues a session for a password alone (a code is emailed on every sign-in)', async () => {
+      const user = await t.createUser('HEIWA_AUTO');
       const res = await t.http().post('/api/v1/auth/login').send({ email: user.email, password: user.password }).expect(200);
-      expect(res.body).toEqual({ next: 'MFA_ENROLL', challengeToken: expect.any(String), challengeExpiresAt: expect.any(String) });
+      expect(res.body).toEqual({
+        next: 'OTP_VERIFY',
+        challengeToken: expect.any(String),
+        challengeExpiresAt: expect.any(String),
+        codeExpiresAt: expect.any(String),
+      });
       expect(res.headers['set-cookie']).toBeUndefined();
+      expect(await t.mailedCodeFor(user.email)).toMatch(/^\d{6}$/);
     });
 
     it('rejects unknown body fields (mass-assignment protection)', async () => {
       await t.http().post('/api/v1/auth/login').send({ email: 'a@b.co', password: 'x', role: 'AUTOHUB_ADMIN' }).expect(400);
     });
 
-    it('enrols MFA, then signs in with a hardened refresh cookie', async () => {
+    it('signs in with the emailed code and returns the profile without secrets', async () => {
       const user = await t.signIn(await t.createUser('AUTOHUB_ADMIN'));
-      expect(user.recoveryCodes).toHaveLength(10);
 
       const me = await t.http().get('/api/v1/users/me').set('Authorization', `Bearer ${user.accessToken}`).expect(200);
-      expect(me.body).toMatchObject({ email: user.email, role: 'AUTOHUB_ADMIN', mfaEnabled: true });
-      expect(me.body.permissions).toContain('users:manage');
+      expect(me.body).toMatchObject({ email: user.email, role: 'AUTOHUB_ADMIN', purchasing: null });
+      expect(Object.keys(me.body).sort()).toEqual(
+        ['createdAt', 'email', 'fullName', 'id', 'lastLoginAt', 'purchasing', 'role', 'status'].sort(),
+      );
       expect(JSON.stringify(me.body)).not.toMatch(/password|hash/i);
     });
 
     it('sets the refresh cookie HttpOnly, SameSite=Strict and scoped to /api/v1/auth', async () => {
       const user = await t.createUser('READONLY_AUDITOR');
-      const login = await t.http().post('/api/v1/auth/login').send({ email: user.email, password: user.password });
-      const { body: enrollment } = await t.http().post('/api/v1/auth/mfa/enrollment').send({ challengeToken: login.body.challengeToken });
+      const challengeToken = await t.startSignIn(user);
       const res = await t
         .http()
-        .post('/api/v1/auth/mfa/enrollment/confirm')
-        .send({ challengeToken: login.body.challengeToken, code: await totpForStep(enrollment.secret, 0) })
+        .post('/api/v1/auth/login/verify')
+        .send({ challengeToken, code: await t.mailedCodeFor(user.email) })
         .expect(200);
       const cookie = ([] as string[]).concat(res.headers['set-cookie'] ?? [])[0] ?? '';
       expect(cookie).toMatch(/HttpOnly/i);
@@ -90,28 +96,83 @@ describe('Authentication (e2e)', () => {
     });
   });
 
-  describe('MFA verification', () => {
-    it('accepts a TOTP code once and rejects its replay', async () => {
-      const user = await t.signIn(await t.createUser('AUTOHUB_ADMIN'));
-      const code = await totpForStep(user.totpSecret, 1);
+  describe('sign-in code', () => {
+    const verify = (challengeToken: string, code: string) =>
+      t.http().post('/api/v1/auth/login/verify').send({ challengeToken, code });
+    const wrongCode = (code: string) => (code === '000000' ? '111111' : '000000');
 
-      const first = await t.http().post('/api/v1/auth/login').send({ email: user.email, password: user.password }).expect(200);
-      expect(first.body.next).toBe('MFA_VERIFY');
-      await t.http().post('/api/v1/auth/mfa/verify').send({ challengeToken: first.body.challengeToken, code }).expect(200);
+    it('accepts a code once; it cannot be replayed on the next sign-in', async () => {
+      const user = await t.createUser('AUTOHUB_ADMIN');
+      const first = await t.startSignIn(user);
+      const code = await t.mailedCodeFor(user.email);
+      await verify(first, code).expect(200);
+      await verify(first, code).expect(401);
 
-      const second = await t.http().post('/api/v1/auth/login').send({ email: user.email, password: user.password }).expect(200);
-      await t.http().post('/api/v1/auth/mfa/verify').send({ challengeToken: second.body.challengeToken, code }).expect(401);
+      const second = await t.startSignIn(user);
+      const next = await t.mailedCodeFor(user.email);
+      if (next !== code) await verify(second, code).expect(401);
+      await verify(second, next).expect(200);
     });
 
-    it('accepts each recovery code exactly once', async () => {
-      const user = await t.signIn(await t.createUser('AUTOHUB_ADMIN'));
-      const [recoveryCode] = user.recoveryCodes;
+    it('a new sign-in replaces the earlier pending one', async () => {
+      const user = await t.createUser('AUTOHUB_ADMIN');
+      const first = await t.startSignIn(user);
+      const firstCode = await t.mailedCodeFor(user.email);
+      const second = await t.startSignIn(user);
+      const secondCode = await t.mailedCodeFor(user.email);
 
-      const first = await t.http().post('/api/v1/auth/login').send({ email: user.email, password: user.password });
-      await t.http().post('/api/v1/auth/mfa/verify').send({ challengeToken: first.body.challengeToken, code: recoveryCode }).expect(200);
+      await verify(first, firstCode).expect(401);
+      await verify(first, secondCode).expect(401);
+      await verify(second, secondCode).expect(200);
+    });
 
-      const second = await t.http().post('/api/v1/auth/login').send({ email: user.email, password: user.password });
-      await t.http().post('/api/v1/auth/mfa/verify').send({ challengeToken: second.body.challengeToken, code: recoveryCode }).expect(401);
+    it('burns the sign-in after 5 wrong codes, even before the right one', async () => {
+      const user = await t.createUser('AUTOHUB_ADMIN');
+      const challengeToken = await t.startSignIn(user);
+      const code = await t.mailedCodeFor(user.email);
+      for (let attempt = 0; attempt < 5; attempt++) await verify(challengeToken, wrongCode(code)).expect(401);
+      await t.resetRateLimits(); // isolate the per-sign-in budget from the per-client one
+      await verify(challengeToken, code).expect(401);
+
+      const audit = await t.owner.query(`SELECT count(*)::int AS n FROM audit_logs WHERE action = 'auth.mfa.failed' AND actor_user_id = $1`, [user.id]);
+      expect(audit.rows[0].n).toBe(5);
+    });
+
+    it('resends a fresh code at most once a minute and retires the old one', async () => {
+      const user = await t.createUser('AUTOHUB_ADMIN');
+      const challengeToken = await t.startSignIn(user);
+      const oldCode = await t.mailedCodeFor(user.email);
+
+      const tooSoon = await t.http().post('/api/v1/auth/login/resend').send({ challengeToken }).expect(429);
+      expect(tooSoon.body.message).toMatch(/wait \d+ seconds/);
+
+      // Age the first code past the cooldown instead of waiting a minute.
+      await t.owner.query(
+        `UPDATE auth_challenges SET created_at = created_at - interval '2 minutes' WHERE user_id = $1 AND purpose = 'LOGIN_OTP'`,
+        [user.id],
+      );
+      const resent = await t.http().post('/api/v1/auth/login/resend').send({ challengeToken }).expect(200);
+      expect(resent.body).toEqual({ codeExpiresAt: expect.any(String) });
+      const newCode = await t.mailedCodeFor(user.email);
+
+      if (newCode !== oldCode) await verify(challengeToken, oldCode).expect(401);
+      await verify(challengeToken, newCode).expect(200);
+    });
+
+    it('rejects a resend or verify with an unknown challenge token', async () => {
+      const fake = 'x'.repeat(43);
+      await t.http().post('/api/v1/auth/login/resend').send({ challengeToken: fake }).expect(401);
+      await verify(fake, '123456').expect(401);
+    });
+
+    it('does not accept a password-reset code as a sign-in code', async () => {
+      const user = await t.createUser('AUTOHUB_ADMIN');
+      await t.http().post('/api/v1/auth/password/forgot').send({ email: user.email }).expect(202);
+      const resetCode = await t.mailedCodeFor(user.email);
+      const challengeToken = await t.startSignIn(user);
+      const loginCode = await t.mailedCodeFor(user.email);
+      if (resetCode !== loginCode) await verify(challengeToken, resetCode).expect(401);
+      await verify(challengeToken, loginCode).expect(200);
     });
   });
 

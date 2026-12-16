@@ -49,10 +49,10 @@ export class PasswordResetService {
       if (!user || user.status === 'SUSPENDED') return;
       if (await this.dailyCapReached(tx, user.id)) return;
 
-      const lastIssuedAt = await this.challenges.lastOtpIssuedAt(tx, user.id);
+      const lastIssuedAt = await this.challenges.lastOtpIssuedAt(tx, user.id, 'PASSWORD_RESET_OTP');
       if (lastIssuedAt && Date.now() - lastIssuedAt.getTime() < OTP_RESEND_COOLDOWN_MS) return;
 
-      const otp = await this.challenges.issueOtp(tx, user.id);
+      const otp = await this.challenges.issueOtp(tx, user.id, 'PASSWORD_RESET_OTP');
       await this.mail.enqueue(tx, {
         to: user.email,
         subject: 'Your AutoHub verification code',
@@ -75,10 +75,10 @@ export class PasswordResetService {
       if (!user) return null;
       // Serialise verifications for this account so parallel guesses cannot overrun the daily cap.
       await this.users.lockForSignIn(tx, user.id);
-      const failures = await this.challenges.otpFailuresSince(tx, user.id, new Date(Date.now() - DAY_MS));
+      const failures = await this.challenges.otpFailuresSince(tx, user.id, 'PASSWORD_RESET_OTP', new Date(Date.now() - DAY_MS));
       if (failures >= MAX_DAILY_OTP_FAILURES) return null;
 
-      const challenge = await this.challenges.findActiveOtp(tx, user.id);
+      const challenge = await this.challenges.findActiveOtp(tx, user.id, 'PASSWORD_RESET_OTP');
       if (!challenge) return null;
 
       if (!this.challenges.otpMatches(challenge, code)) {
@@ -111,7 +111,7 @@ export class PasswordResetService {
       if (!(await this.challenges.consume(tx, target.challenge.id))) return false;
       await this.users.setPassword(tx, target.user.id, passwordHash);
       await this.sessions.revokeAllForUser(tx, target.user.id, 'password_reset');
-      await this.challenges.invalidate(tx, target.user.id, ['PASSWORD_RESET_OTP', 'PASSWORD_RESET', 'MFA_VERIFY', 'MFA_ENROLL']);
+      await this.challenges.invalidate(tx, target.user.id, ['PASSWORD_RESET_OTP', 'PASSWORD_RESET', 'MFA_VERIFY', 'LOGIN_OTP']);
       await this.audit.record(tx, {
         action: AuditAction.PasswordResetCompleted,
         outcome: 'SUCCESS',
@@ -123,7 +123,7 @@ export class PasswordResetService {
   }
 
   private async dailyCapReached(tx: Tx, userId: string): Promise<boolean> {
-    const failures = await this.challenges.otpFailuresSince(tx, userId, new Date(Date.now() - DAY_MS));
+    const failures = await this.challenges.otpFailuresSince(tx, userId, 'PASSWORD_RESET_OTP', new Date(Date.now() - DAY_MS));
     return failures >= MAX_DAILY_OTP_FAILURES;
   }
 

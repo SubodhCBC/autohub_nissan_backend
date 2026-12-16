@@ -5,6 +5,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseService } from '../../database/database.service.js';
 import { Public } from '../auth/decorators/public.decorator.js';
 import { BlobStorageService } from '../storage/blob-storage.service.js';
+import { ApiOk } from '../../common/openapi/api-responses.js';
+import { healthResponseSchema } from '../../common/openapi/response-schemas.js';
 
 const READINESS_TIMEOUT_MS = 2_000;
 
@@ -27,17 +29,18 @@ export class HealthController {
 
   /** Liveness: the process is up. No dependencies — a restart never fixes a database. */
   @Get('health')
+  @ApiOk(healthResponseSchema, 'The process is up')
   live() {
     return { status: 'ok' };
   }
 
-  /** Readiness: 503 while either database pool or Blob Storage is unreachable. */
+  /** Readiness: 503 while either the database pool or Blob Storage is unreachable. */
   @Get('ready')
+  @ApiOk(healthResponseSchema, 'Database and Blob Storage reachable; 503 otherwise')
   async ready() {
     try {
       await Promise.all([
-        withTimeout('database (app pool)', this.db.nonTenant.$queryRaw`SELECT 1`),
-        withTimeout('database (auth pool)', this.db.auth.$queryRaw`SELECT 1`),
+        withTimeout('database', this.db.nonTenant.$queryRaw`SELECT 1`),
         withTimeout('blob storage', this.storage.ping()),
       ]);
       return { status: 'ok' };

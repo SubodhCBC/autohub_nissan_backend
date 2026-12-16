@@ -24,7 +24,6 @@
     "db:migrate": "prisma migrate deploy",
     "db:migrate:dev": "prisma migrate dev",
     "db:status": "prisma migrate status",
-    "db:roles": "node scripts/setup-local.mjs roles",
     "admin:create": "nest build && node dist/cli/create-admin.js",
     "secrets:generate": "node scripts/generate-secrets.mjs",
     "setup:env": "node scripts/setup-local.mjs env",
@@ -49,11 +48,11 @@
     "file-type": "^22.3.0",
     "helmet": "^8.3.0",
     "jose": "^6.3.0",
-    "otplib": "^13.6.0",
     "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "sharp": "^0.35.6",
+    "yauzl": "^3.4.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -66,6 +65,7 @@
     "@types/node": "^22.20.7",
     "@types/pg": "^8.23.1",
     "@types/supertest": "^7.0.0",
+    "@types/yauzl": "^3.4.0",
     "@vitest/coverage-v8": "^4.1.2",
     "oxlint": "^1.58.0",
     "oxlint-tsgolint": "^7.0.2001",

@@ -12,24 +12,27 @@ export const Permission = {
   FilesRead: 'files:read',
   AuditRead: 'audit:read',
 
-  // Programme domain — USER_ROLES.md §3 (endpoints arrive in Phase 2)
+  // Programme domain (Phase 2 — aligned with frontend portal & brief v1.1)
   DealerApplicationSubmit: 'dealer-application:submit',
   TermsAccept: 'terms:accept',
+  DealersRead: 'dealers:read',
+  DealerApplicationsReview: 'dealer-applications:review',
+  DealersManage: 'dealers:manage',
+  /** A dealer edits its own primary contact details. */
+  DealerContactUpdate: 'dealer-contact:update',
+  /** Nissan staff stop an approved dealership from buying, or let it buy again. */
+  DealerPurchasingControl: 'dealers:purchasing-control',
+  SettingsRead: 'settings:read',
+  SettingsManage: 'settings:manage',
   StockBrowse: 'stock:browse',
   DealerPricingView: 'pricing:view-dealer',
-  ReservationsCreate: 'reservations:create',
-  OrdersReadOwn: 'orders:read-own',
-  OrdersReadAll: 'orders:read-all',
-  AdditionalCostsDecide: 'additional-costs:decide',
-  AdditionalCostsPropose: 'additional-costs:propose',
-  DealerUsersManage: 'dealer-users:manage',
-  DealerApplicationsReview: 'dealer-applications:review',
-  PricingZonesAssign: 'pricing-zones:assign',
-  AllocationsManage: 'allocations:manage',
-  MilestonesUpdate: 'milestones:update',
-  MilestonesUpdateJapan: 'milestones:update-japan',
   VehiclesManage: 'vehicles:manage',
   VehiclesBatchImport: 'vehicles:batch-import',
+  OrdersBuyNow: 'orders:buy-now',
+  OrdersRead: 'orders:read',
+  OrdersReadOwn: 'orders:read-own',
+  OrdersReadAll: 'orders:read-all',
+  OrdersUpdate: 'orders:update',
   ReportsExport: 'reports:export',
 } as const;
 
@@ -37,31 +40,50 @@ export type Permission = (typeof Permission)[keyof typeof Permission];
 
 const P = Permission;
 
-const DEALER_USER_PERMISSIONS = [
+/**
+ * A dealership's login. It may browse while its application is open, but Buy Now
+ * also needs the dealership to be approved by both Nissan organisations and not
+ * stopped; PurchasesService checks that in the purchase transaction.
+ */
+const DEALER_PERMISSIONS = [
+  P.DealerApplicationSubmit,
+  P.DealerContactUpdate,
   P.TermsAccept,
+  P.SettingsRead,
   P.StockBrowse,
   P.DealerPricingView,
-  P.ReservationsCreate,
+  P.OrdersBuyNow,
+  P.OrdersRead,
   P.OrdersReadOwn,
-  P.AdditionalCostsDecide,
   P.FilesUpload,
   P.FilesRead,
 ] as const;
 
-/** The permissions matrix from USER_ROLES.md §3 — least privilege per role. */
+/** Nissan Financial Services and Nissan New Zealand: dealer approval and the purchase stop, nothing else. */
+const NISSAN_STAFF_PERMISSIONS = [
+  P.DealersRead,
+  P.DealerApplicationsReview,
+  P.DealerPurchasingControl,
+  P.SettingsRead,
+] as const;
+
+/** Least-privilege role -> permission matrix. */
 export const ROLE_PERMISSIONS: Readonly<Record<UserRole, ReadonlySet<Permission>>> = {
-  DEALER_APPLICANT: new Set([P.DealerApplicationSubmit, P.TermsAccept]),
-  DEALER_USER: new Set(DEALER_USER_PERMISSIONS),
-  DEALER_ADMIN: new Set([...DEALER_USER_PERMISSIONS, P.DealerUsersManage, P.UsersRead]),
+  DEALER: new Set(DEALER_PERMISSIONS),
+  NISSAN_FINANCIAL_SERVICES: new Set(NISSAN_STAFF_PERMISSIONS),
+  NISSAN_NZ: new Set(NISSAN_STAFF_PERMISSIONS),
   AUTOHUB_ADMIN: new Set([
     P.StockBrowse,
     P.DealerPricingView,
+    P.OrdersRead,
     P.OrdersReadAll,
-    P.AdditionalCostsPropose,
-    P.DealerApplicationsReview,
-    P.PricingZonesAssign,
-    P.AllocationsManage,
-    P.MilestonesUpdate,
+    P.OrdersUpdate,
+    P.DealersRead,
+    P.DealersManage,
+    P.SettingsRead,
+    P.SettingsManage,
+    P.VehiclesManage,
+    P.VehiclesBatchImport,
     P.ReportsExport,
     P.AuditRead,
     P.UsersRead,
@@ -69,18 +91,14 @@ export const ROLE_PERMISSIONS: Readonly<Record<UserRole, ReadonlySet<Permission>
     P.FilesUpload,
     P.FilesRead,
   ]),
-  NISSAN_JAPAN: new Set([
-    P.StockBrowse,
-    P.VehiclesManage,
-    P.VehiclesBatchImport,
-    P.MilestonesUpdateJapan,
-    P.FilesUpload,
-    P.FilesRead,
-  ]),
+  HEIWA_AUTO: new Set([P.StockBrowse, P.OrdersRead, P.OrdersReadAll, P.FilesRead, P.SettingsRead]),
   READONLY_AUDITOR: new Set([
     P.StockBrowse,
     P.DealerPricingView,
+    P.OrdersRead,
     P.OrdersReadAll,
+    P.DealersRead,
+    P.SettingsRead,
     P.ReportsExport,
     P.AuditRead,
     P.UsersRead,

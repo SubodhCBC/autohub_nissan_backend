@@ -3,6 +3,7 @@ import { MulterModule } from '@nestjs/platform-express';
 import { AppConfig } from '../../config/app-config.js';
 import { AuditModule } from '../audit/audit.module.js';
 import { StorageModule } from '../storage/storage.module.js';
+import { DirectUploadService } from './direct-upload.service.js';
 import { FilesController } from './files.controller.js';
 import { FilesService } from './files.service.js';
 import { MalwareScanController } from './malware-scan.controller.js';
@@ -22,6 +23,7 @@ import { ScanWebhookGuard } from './scan-webhook.guard.js';
     }),
   ],
   controllers: [FilesController, MalwareScanController],
-  providers: [FilesService, MalwareScanService, ScanWebhookGuard],
+  providers: [FilesService, DirectUploadService, MalwareScanService, ScanWebhookGuard],
+  exports: [FilesService],
 })
 export class FilesModule {}

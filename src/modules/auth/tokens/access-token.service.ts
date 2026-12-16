@@ -1,10 +1,12 @@
 import { Injectable, type OnModuleInit } from '@nestjs/common';
-import { decodeProtectedHeader, importPKCS8, importSPKI, jwtVerify, SignJWT, type CryptoKey } from 'jose';
+import { importPKCS8, importSPKI, jwtVerify, SignJWT, type CryptoKey } from 'jose';
 import { randomUUID } from 'node:crypto';
 import { AppConfig } from '../../../config/app-config.js';
 
 const ALGORITHM = 'EdDSA'; // Ed25519
 const TOKEN_TYPE = 'at+jwt'; // RFC 9068 — stops other JWT types being replayed as access tokens
+const JWT_ISSUER = 'autohub-api';
+const JWT_AUDIENCE = 'autohub-portal';
 
 export interface AccessTokenClaims {
   readonly userId: string;
@@ -22,36 +24,28 @@ export interface IssuedAccessToken {
  * Tokens carry identifiers only (`sub`, `sid`) — never roles or permissions.
  * The authentication guard reloads the session and user on every request, so
  * logout, suspension and role changes apply immediately.
- *
- * Key rotation: tokens are signed with JWT_KEY_ID and verified by the `kid` in
- * their header. During a rotation, JWT_PREVIOUS_PUBLIC_KEY / JWT_PREVIOUS_KEY_ID
- * keep tokens from the old key valid until they expire (one access-token TTL),
- * after which the previous key can be removed.
  */
 @Injectable()
 export class AccessTokenService implements OnModuleInit {
   private privateKey!: CryptoKey;
-  private readonly verificationKeys = new Map<string, CryptoKey>();
+  private publicKey!: CryptoKey;
 
   constructor(private readonly config: AppConfig) {}
 
   async onModuleInit(): Promise<void> {
-    const { jwtPrivateKeyPem, jwtPublicKeyPem, jwtKeyId, jwtPreviousKey } = this.config.auth;
+    const { jwtPrivateKeyPem, jwtPublicKeyPem } = this.config.auth;
     this.privateKey = await importPKCS8(jwtPrivateKeyPem, ALGORITHM);
-    this.verificationKeys.set(jwtKeyId, await importSPKI(jwtPublicKeyPem, ALGORITHM));
-    if (jwtPreviousKey) {
-      this.verificationKeys.set(jwtPreviousKey.keyId, await importSPKI(jwtPreviousKey.publicKeyPem, ALGORITHM));
-    }
+    this.publicKey = await importSPKI(jwtPublicKeyPem, ALGORITHM);
     await this.assertKeyPairMatches();
   }
 
   async issue({ userId, sessionId }: AccessTokenClaims): Promise<IssuedAccessToken> {
-    const { jwtIssuer, jwtAudience, jwtKeyId, accessTokenTtlSeconds } = this.config.auth;
+    const { accessTokenTtlSeconds } = this.config.auth;
     const token = await new SignJWT({ sid: sessionId })
-      .setProtectedHeader({ alg: ALGORITHM, kid: jwtKeyId, typ: TOKEN_TYPE })
+      .setProtectedHeader({ alg: ALGORITHM, typ: TOKEN_TYPE })
       .setSubject(userId)
-      .setIssuer(jwtIssuer)
-      .setAudience(jwtAudience)
+      .setIssuer(JWT_ISSUER)
+      .setAudience(JWT_AUDIENCE)
       .setIssuedAt()
       .setJti(randomUUID())
       .setExpirationTime(`${accessTokenTtlSeconds}s`)
@@ -62,13 +56,10 @@ export class AccessTokenService implements OnModuleInit {
   /** Returns the claims of a valid token, or null for anything invalid, expired or forged. */
   async verify(token: string): Promise<AccessTokenClaims | null> {
     try {
-      const { kid } = decodeProtectedHeader(token);
-      const key = typeof kid === 'string' ? this.verificationKeys.get(kid) : undefined;
-      if (!key) return null;
-      const { payload } = await jwtVerify(token, key, {
+      const { payload } = await jwtVerify(token, this.publicKey, {
         algorithms: [ALGORITHM], // never trust the header's `alg` (no `none`, no HS/RS confusion)
-        issuer: this.config.auth.jwtIssuer,
-        audience: this.config.auth.jwtAudience,
+        issuer: JWT_ISSUER,
+        audience: JWT_AUDIENCE,
         typ: TOKEN_TYPE,
         requiredClaims: ['sub', 'sid', 'iat', 'exp', 'jti'],
         clockTolerance: 5,
@@ -87,7 +78,7 @@ export class AccessTokenService implements OnModuleInit {
   private async assertKeyPairMatches(): Promise<void> {
     const probe = await this.issue({ userId: randomUUID(), sessionId: randomUUID() });
     if (!(await this.verify(probe.token))) {
-      throw new Error('JWT_PRIVATE_KEY and JWT_PUBLIC_KEY do not form a key pair (or JWT_KEY_ID is misconfigured)');
+      throw new Error('JWT_PRIVATE_KEY and JWT_PUBLIC_KEY do not form a key pair');
     }
   }
 }

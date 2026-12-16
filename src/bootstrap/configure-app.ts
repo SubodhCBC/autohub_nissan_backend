@@ -1,6 +1,8 @@
 import { RequestMethod, StandardSchemaValidationPipe, VersioningType } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swagger';
+import { toOpenApiSchema } from '../common/openapi/api-responses.js';
+import { errorResponseSchema } from '../common/openapi/response-schemas.js';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { AllExceptionsFilter } from '../common/http/all-exceptions.filter.js';
@@ -38,8 +40,8 @@ export function configureApp(app: NestExpressApplication): void {
     origin: [...config.http.corsAllowedOrigins],
     credentials: true,
     methods: ['GET', 'POST', 'PATCH', 'DELETE'],
-    allowedHeaders: ['Authorization', 'Content-Type', 'X-Request-Id'],
-    exposedHeaders: ['X-Request-Id', 'Retry-After'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'X-Request-Id', 'Idempotency-Key'],
+    exposedHeaders: ['X-Request-Id', 'Retry-After', 'Content-Disposition', 'Idempotent-Replayed'],
     maxAge: 600,
   });
 
@@ -61,6 +63,32 @@ export function configureApp(app: NestExpressApplication): void {
       .setVersion('1')
       .addBearerAuth()
       .build();
-    SwaggerModule.setup('docs', app, () => SwaggerModule.createDocument(app, document));
+    SwaggerModule.setup('docs', app, () => withErrorResponses(SwaggerModule.createDocument(app, document)));
   }
+}
+
+/**
+ * Every route answers errors in one shape (`AllExceptionsFilter`): add it once as a component and
+ * as each operation's `default` response.
+ */
+type ComponentSchema = NonNullable<NonNullable<OpenAPIObject['components']>['schemas']>[string];
+
+export function withErrorResponses(document: OpenAPIObject): OpenAPIObject {
+  document.components = {
+    ...document.components,
+    schemas: { ...document.components?.schemas, ErrorResponse: toOpenApiSchema(errorResponseSchema) as ComponentSchema },
+  };
+  const errorResponse = {
+    description: 'Error: `{ statusCode, error, message, requestId }`',
+    content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+  };
+  for (const path of Object.values(document.paths)) {
+    for (const operation of Object.values(path)) {
+      if (operation && typeof operation === 'object' && 'responses' in operation) {
+        const responses = (operation as { responses: Record<string, unknown> }).responses;
+        responses['default'] ??= errorResponse;
+      }
+    }
+  }
+  return document;
 }

@@ -7,18 +7,16 @@ import { SensitiveRateLimit } from '../rate-limit/rate-limit.decorators.js';
 import {
   changePasswordSchema,
   forgotPasswordSchema,
+  loginResendSchema,
   loginSchema,
-  mfaEnrollmentConfirmSchema,
-  mfaEnrollmentStartSchema,
-  mfaVerifySchema,
+  loginVerifySchema,
   resetPasswordSchema,
   verifyResetCodeSchema,
   type ChangePasswordInput,
   type ForgotPasswordInput,
   type LoginInput,
-  type MfaEnrollmentConfirmInput,
-  type MfaEnrollmentStartInput,
-  type MfaVerifyInput,
+  type LoginResendInput,
+  type LoginVerifyInput,
   type ResetPasswordInput,
   type VerifyResetCodeInput,
 } from './auth.schemas.js';
@@ -27,14 +25,21 @@ import { Public } from './decorators/public.decorator.js';
 import { TrustedOriginGuard } from './guards/trusted-origin.guard.js';
 import { PasswordResetService } from './password/password-reset.service.js';
 import { clearRefreshCookie, readRefreshCookie, setRefreshCookie } from './refresh-cookie.js';
+import { ApiAccepted, ApiOk } from '../../common/openapi/api-responses.js';
+import {
+  loginCodeResentResponseSchema,
+  loginResponseSchema,
+  messageResponseSchema,
+  resetTokenResponseSchema,
+  sessionResponseSchema,
+} from '../../common/openapi/response-schemas.js';
 
 /**
- * Sign-in flow (MFA is mandatory for every account):
+ * Sign-in flow (a code is emailed on EVERY sign-in; a password alone never signs in):
  *
- *   POST /auth/login                    email + password  → { next, challengeToken }
- *   POST /auth/mfa/verify               challenge + code  → session      (next = MFA_VERIFY)
- *   POST /auth/mfa/enrollment           challenge         → TOTP secret  (next = MFA_ENROLL)
- *   POST /auth/mfa/enrollment/confirm   challenge + code  → session + recovery codes
+ *   POST /auth/login          email + password  → emails a 6-digit code, returns { next: OTP_VERIFY, challengeToken }
+ *   POST /auth/login/verify   challenge + code  → session
+ *   POST /auth/login/resend   challenge         → emails a fresh code (once a minute)
  *
  * A session = short-lived access token (JSON body, keep it in memory) plus a
  * rotating refresh token in an HttpOnly, Secure, SameSite=Strict cookie.
@@ -52,36 +57,28 @@ export class AuthController {
   @SensitiveRateLimit()
   @Post('login')
   @HttpCode(HttpStatus.OK)
+  @ApiOk(loginResponseSchema)
   login(@Body({ schema: loginSchema }) body: LoginInput) {
     return this.auth.login(body.email, body.password);
   }
 
   @Public()
   @SensitiveRateLimit()
-  @Post('mfa/verify')
+  @Post('login/verify')
   @HttpCode(HttpStatus.OK)
-  async verifyMfa(@Body({ schema: mfaVerifySchema }) body: MfaVerifyInput, @Res({ passthrough: true }) res: Response) {
-    return this.respondWithSession(res, await this.auth.verifyMfa(body.challengeToken, body.code));
+  @ApiOk(sessionResponseSchema, 'Session; the refresh token is set as the ah_refresh cookie')
+  async verifyLoginCode(@Body({ schema: loginVerifySchema }) body: LoginVerifyInput, @Res({ passthrough: true }) res: Response) {
+    return this.respondWithSession(res, await this.auth.verifyLoginCode(body.challengeToken, body.code));
   }
 
+  /** 429 with the wait in the message when asked again within a minute. */
   @Public()
   @SensitiveRateLimit()
-  @Post('mfa/enrollment')
+  @Post('login/resend')
   @HttpCode(HttpStatus.OK)
-  beginMfaEnrollment(@Body({ schema: mfaEnrollmentStartSchema }) body: MfaEnrollmentStartInput) {
-    return this.auth.beginMfaEnrollment(body.challengeToken);
-  }
-
-  @Public()
-  @SensitiveRateLimit()
-  @Post('mfa/enrollment/confirm')
-  @HttpCode(HttpStatus.OK)
-  async confirmMfaEnrollment(
-    @Body({ schema: mfaEnrollmentConfirmSchema }) body: MfaEnrollmentConfirmInput,
-    @Res({ passthrough: true }) res: Response,
-  ) {
-    const { recoveryCodes, ...session } = await this.auth.confirmMfaEnrollment(body.challengeToken, body.code);
-    return { ...this.respondWithSession(res, session), recoveryCodes };
+  @ApiOk(loginCodeResentResponseSchema)
+  resendLoginCode(@Body({ schema: loginResendSchema }) body: LoginResendInput) {
+    return this.auth.resendLoginCode(body.challengeToken);
   }
 
   /** Cookie-authenticated: only callable from a trusted front-end origin. */
@@ -90,13 +87,14 @@ export class AuthController {
   @SensitiveRateLimit()
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
+  @ApiOk(sessionResponseSchema, 'New session; the cookie is rotated')
   async refresh(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
     const refreshToken = readRefreshCookie(req);
     if (!refreshToken) throw new UnauthorizedException('Session expired. Please sign in again.');
     try {
       return this.respondWithSession(res, await this.auth.refresh(refreshToken));
     } catch (error) {
-      clearRefreshCookie(res, this.config.auth.cookieSecure);
+      clearRefreshCookie(res, this.config.auth.refreshCookie);
       throw error;
     }
   }
@@ -108,7 +106,7 @@ export class AuthController {
   @HttpCode(HttpStatus.NO_CONTENT)
   async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<void> {
     await this.auth.logout(readRefreshCookie(req));
-    clearRefreshCookie(res, this.config.auth.cookieSecure);
+    clearRefreshCookie(res, this.config.auth.refreshCookie);
   }
 
   @ApiBearerAuth()
@@ -117,7 +115,7 @@ export class AuthController {
   @HttpCode(HttpStatus.NO_CONTENT)
   async logoutAll(@Res({ passthrough: true }) res: Response): Promise<void> {
     await this.auth.logoutEverywhere();
-    clearRefreshCookie(res, this.config.auth.cookieSecure);
+    clearRefreshCookie(res, this.config.auth.refreshCookie);
   }
 
   @ApiBearerAuth()
@@ -134,6 +132,7 @@ export class AuthController {
   @SensitiveRateLimit()
   @Post('password/forgot')
   @HttpCode(HttpStatus.ACCEPTED)
+  @ApiAccepted(messageResponseSchema, 'Always the same answer, whether or not the account exists')
   async forgotPassword(@Body({ schema: forgotPasswordSchema }) body: ForgotPasswordInput) {
     await this.passwordReset.request(body.email);
     return { message: 'If an account exists for this email, a verification code has been sent.' };
@@ -143,6 +142,7 @@ export class AuthController {
   @SensitiveRateLimit()
   @Post('password/verify-code')
   @HttpCode(HttpStatus.OK)
+  @ApiOk(resetTokenResponseSchema)
   async verifyResetCode(@Body({ schema: verifyResetCodeSchema }) body: VerifyResetCodeInput) {
     const { token, expiresAt } = await this.passwordReset.verifyCode(body.email, body.code);
     return { resetToken: token, expiresAt };
@@ -158,7 +158,7 @@ export class AuthController {
 
   /** Moves the refresh token into its cookie; the body carries only the access token. */
   private respondWithSession(res: Response, { refreshToken, ...session }: AuthenticatedSession) {
-    setRefreshCookie(res, refreshToken, this.config.auth.cookieSecure);
+    setRefreshCookie(res, refreshToken, this.config.auth.refreshCookie);
     return session;
   }
 }

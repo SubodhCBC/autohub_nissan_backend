@@ -9,7 +9,6 @@ import { AuthService } from './auth.service.js';
 import { ChallengesService } from './challenges/challenges.service.js';
 import { AuthenticationGuard } from './guards/authentication.guard.js';
 import { TrustedOriginGuard } from './guards/trusted-origin.guard.js';
-import { MfaService } from './mfa/mfa.service.js';
 import { PasswordHasher } from './password/password-hasher.service.js';
 import { PasswordResetService } from './password/password-reset.service.js';
 import { SignInThrottle } from './sign-in-throttle.service.js';
@@ -24,7 +23,6 @@ import { AccessTokenService } from './tokens/access-token.service.js';
     PasswordHasher,
     AccessTokenService,
     ChallengesService,
-    MfaService,
     SignInThrottle,
     AuthenticationGuard,
     TrustedOriginGuard,

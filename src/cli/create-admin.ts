@@ -5,8 +5,8 @@
  *
  * No password is accepted here (nothing secret lands in shell history or CI
  * logs). The account is created in PENDING_ACTIVATION; the administrator sets
- * a password through "Forgot password" (emailed code) and enrols MFA at first
- * sign-in — exactly like every other user.
+ * a password through "Forgot password" (emailed code), and every sign-in asks
+ * for a code emailed to that inbox, exactly like every other user.
  */
 import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -70,7 +70,7 @@ async function main(): Promise<void> {
 
     console.log(
       `Created administrator ${admin.email} (${admin.id}).\n` +
-        'Next: use "Forgot password" to set a password, then sign in and enrol MFA.',
+        'Next: use "Forgot password" to set a password, then sign in with the emailed code.',
     );
   } catch (error) {
     if (!isUniqueViolation(error)) throw error;

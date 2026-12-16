@@ -1,11 +1,16 @@
 import { deflateSync } from 'node:zlib';
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
-import { inspectAndSanitize, RejectedFileError, sanitizeFileName } from './file-inspector.js';
+import { inspectAndSanitize, inspectDirectUpload, RejectedFileError, sanitizeFileName } from './file-inspector.js';
 
 const solidImage = () => sharp({ create: { width: 32, height: 32, channels: 3, background: '#000' } });
 
 describe('inspectAndSanitize', () => {
+  it('reports the pixel size of an image, and none for a document', async () => {
+    const result = await inspectAndSanitize(await sharp({ create: { width: 40, height: 30, channels: 3, background: '#000' } }).png().toBuffer());
+    expect(result.image).toEqual({ width: 40, height: 30 });
+  });
+
   it('re-encodes a JPEG and drops its EXIF metadata', async () => {
     const photo = await solidImage().jpeg().withExif({ IFD0: { Make: 'TrackingCam' } }).toBuffer();
     const result = await inspectAndSanitize(photo);
@@ -81,5 +86,29 @@ describe('sanitizeFileName', () => {
     [undefined, 'webp', 'file.webp'],
   ])('turns %j into %j', (input, extension, expected) => {
     expect(sanitizeFileName(input, extension)).toBe(expected);
+  });
+});
+
+describe('inspectDirectUpload', () => {
+  const photo = (width: number, height: number) => sharp({ create: { width, height, channels: 3, background: '#808080' } });
+
+  it('accepts JPEG, PNG and WebP by content and reports the size as displayed', async () => {
+    expect(await inspectDirectUpload(await photo(64, 48).jpeg().toBuffer())).toEqual({
+      contentType: 'image/jpeg',
+      extension: 'jpg',
+      image: { width: 64, height: 48 },
+    });
+    expect(await inspectDirectUpload(await photo(64, 48).png().toBuffer())).toMatchObject({ contentType: 'image/png' });
+    expect(await inspectDirectUpload(await photo(64, 48).webp().toBuffer())).toMatchObject({ contentType: 'image/webp' });
+    // Stored 64 x 48 but marked "rotate 90°": shown as 48 x 64.
+    const turned = await photo(64, 48).jpeg().withMetadata({ orientation: 6 }).toBuffer();
+    expect((await inspectDirectUpload(turned)).image).toEqual({ width: 48, height: 64 });
+  });
+
+  it('rejects documents, other types and damaged images', async () => {
+    await expect(inspectDirectUpload(Buffer.from('%PDF-1.7\n%âãÏÓ\n1 0 obj\n<<>>\nendobj\n'))).rejects.toBeInstanceOf(RejectedFileError);
+    await expect(inspectDirectUpload(Buffer.from('<svg onload="alert(1)"/>'))).rejects.toBeInstanceOf(RejectedFileError);
+    const jpeg = await photo(64, 48).jpeg().toBuffer();
+    await expect(inspectDirectUpload(jpeg.subarray(0, jpeg.length - 200))).rejects.toBeInstanceOf(RejectedFileError);
   });
 });

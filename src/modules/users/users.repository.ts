@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
-import { cursorPageArgs } from '../../common/http/pagination.js';
+import { cursorPageArgs, offsetArgs } from '../../common/http/pagination.js';
 import type { Tx } from '../../database/database.service.js';
 import type { Prisma, UserRole, UserStatus } from '../../generated/prisma/client.js';
+import type { DealerPurchasingState } from '../dealers/dealer.response.js';
 import type { ListUsersQuery } from './users.schemas.js';
 
 /** Columns safe to return from the API — the password hash is never selected here. */
@@ -12,7 +13,6 @@ const publicUserSelect = {
   role: true,
   status: true,
   dealerId: true,
-  mfaEnabledAt: true,
   lastLoginAt: true,
   createdAt: true,
 } satisfies Prisma.UserSelect;
@@ -48,12 +48,26 @@ export class UsersRepository {
     return tx.user.findUnique({ where: { id }, select: publicUserSelect });
   }
 
-  list(tx: Tx, { role, status, dealerId, ...page }: ListUsersQuery): Promise<UserRecord[]> {
-    return tx.user.findMany({
-      ...cursorPageArgs(page),
-      where: { role, status, dealerId },
-      select: publicUserSelect,
-    });
+  async list(tx: Tx, query: ListUsersQuery): Promise<{ rows: UserRecord[]; total?: number }> {
+    const { role, status, dealerId, search, page, cursor, limit } = query;
+    const where: Prisma.UserWhereInput = {
+      role,
+      status,
+      dealerId,
+      ...(search
+        ? {
+            OR: [
+              { fullName: { contains: search, mode: 'insensitive' } },
+              { email: { contains: search, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+    };
+    if (page !== undefined) {
+      const rows = await tx.user.findMany({ ...offsetArgs({ page, limit }), orderBy: { id: 'desc' }, where, select: publicUserSelect });
+      return { rows, total: await tx.user.count({ where }) };
+    }
+    return { rows: await tx.user.findMany({ ...cursorPageArgs({ cursor, limit }), where, select: publicUserSelect }) };
   }
 
   /** Active platform administrators, for security notifications. */
@@ -72,8 +86,55 @@ export class UsersRepository {
     });
   }
 
+  update(
+    tx: Tx,
+    id: string,
+    data: { readonly fullName?: string; readonly role?: UserRole; readonly dealerId?: string | null },
+  ): Promise<UserRecord> {
+    return tx.user.update({ where: { id }, data, select: publicUserSelect });
+  }
+
+  /** Records that keep a user's history and block deleting the account (ON DELETE RESTRICT). */
+  async historyCounts(
+    tx: Tx,
+    id: string,
+  ): Promise<{ purchases: number; files: number; photoQueueEntries: number; photoUploadLogs: number }> {
+    const purchases = await tx.purchase.count({ where: { purchasedByUserId: id } });
+    const files = await tx.storedFile.count({ where: { ownerUserId: id } });
+    const photoQueueEntries = await tx.vehiclePhotoQueueEntry.count({ where: { savedByUserId: id } });
+    const photoUploadLogs = await tx.vehiclePhotoUploadLog.count({ where: { uploadedByUserId: id } });
+    return { purchases, files, photoQueueEntries, photoUploadLogs };
+  }
+
+  /** Deletes the account (RLS: administrators, never themselves). Returns how many rows went. */
+  async delete(tx: Tx, id: string): Promise<number> {
+    const { count } = await tx.user.deleteMany({ where: { id } });
+    return count;
+  }
+
   updateStatus(tx: Tx, id: string, status: UserStatus): Promise<UserRecord> {
     return tx.user.update({ where: { id }, data: { status }, select: publicUserSelect });
+  }
+
+  /** The caller's dealership columns that decide whether it may buy; null for users without one. */
+  async dealerPurchasingState(tx: Tx, dealerId: string | null): Promise<DealerPurchasingState | null> {
+    if (!dealerId) return null;
+    return tx.dealer.findUnique({
+      where: { id: dealerId },
+      select: { status: true, purchasingStoppedAt: true, complianceCentreId: true },
+    });
+  }
+
+  async deletePendingUser(tx: Tx, id: string): Promise<number> {
+    const { count } = await tx.user.deleteMany({
+      where: { id, status: 'PENDING_ACTIVATION' },
+    });
+    return count;
+  }
+
+  async userIdsForDealer(tx: Tx, dealerId: string): Promise<string[]> {
+    const rows = await tx.user.findMany({ where: { dealerId }, select: { id: true } });
+    return rows.map((row) => row.id);
   }
 
   // --- Authentication (called with the SYSTEM scope) --------------------------
@@ -131,16 +192,6 @@ export class UsersRepository {
         ...(user.status === 'PENDING_ACTIVATION' ? { status: 'ACTIVE' as const } : {}),
       },
     });
-  }
-
-  /**
-   * Removes the TOTP factor and every recovery code, so the next sign-in
-   * requires a fresh enrolment. SYSTEM scope only (credential tables).
-   */
-  async resetMfa(tx: Tx, id: string): Promise<void> {
-    await tx.mfaRecoveryCode.deleteMany({ where: { userId: id } });
-    await tx.mfaFactor.deleteMany({ where: { userId: id } });
-    await tx.user.update({ where: { id }, data: { mfaEnabledAt: null }, select: { id: true } });
   }
 
   /** Upgrades a hash produced with older argon2 parameters. */

@@ -6,6 +6,11 @@ export function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
 }
 
+/** A foreign key blocked the change (e.g. deleting a row that others still reference). */
+export function isForeignKeyViolation(error: unknown): boolean {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003';
+}
+
 /**
  * Maps Prisma errors that describe a CLIENT-visible situation to an HTTP error.
  * Everything else stays a 500 (logged, never echoed).

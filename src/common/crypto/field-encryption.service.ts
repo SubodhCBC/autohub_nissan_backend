@@ -8,7 +8,7 @@ const TAG_BYTES = 16;
 const VERSION = 'v1';
 
 /**
- * Authenticated encryption (AES-256-GCM) for sensitive columns such as MFA secrets.
+ * Authenticated encryption (AES-256-GCM) for sensitive data at rest, such as queued mail and idempotent replies.
  *
  * Format: `v1.<iv>.<authTag>.<ciphertext>` (base64url). The version prefix
  * allows key rotation later. `associatedData` binds a ciphertext to its row

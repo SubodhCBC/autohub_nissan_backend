@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { RequestContext } from '../../common/context/request-context.js';
 import type { Tx } from '../../database/database.service.js';
 
-/** Wrong passwords / MFA codes one client may send for one account before it is blocked. */
+/** Wrong passwords / sign-in codes one client may send for one account before it is blocked. */
 export const MAX_FAILURES_PER_CLIENT = 5;
 const WINDOW_MS = 15 * 60_000;
 const BLOCK_MS = 15 * 60_000;

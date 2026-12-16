@@ -1,5 +1,11 @@
 import { parseEnv, type Env } from './env.schema.js';
 
+/** How the refresh-token cookie is set (see COOKIE_SECURE / COOKIE_SAME_SITE). */
+export interface RefreshCookiePolicy {
+  readonly secure: boolean;
+  readonly sameSite: 'strict' | 'lax' | 'none';
+}
+
 /**
  * Typed, immutable application configuration, grouped by concern.
  *
@@ -22,23 +28,17 @@ export class AppConfig {
   readonly database: {
     readonly url: string;
     readonly poolMax: number;
-    readonly authUrl: string;
-    readonly authPoolMax: number;
   };
 
   readonly auth: {
     readonly jwtPrivateKeyPem: string;
     readonly jwtPublicKeyPem: string;
-    readonly jwtKeyId: string;
-    /** Previous verification key during a rotation (tokens it signed stay valid until they expire). */
-    readonly jwtPreviousKey: { readonly keyId: string; readonly publicKeyPem: string } | undefined;
-    readonly jwtIssuer: string;
-    readonly jwtAudience: string;
     readonly accessTokenTtlSeconds: number;
     readonly sessionIdleTimeoutMs: number;
     readonly sessionAbsoluteTimeoutMs: number;
-    readonly cookieSecure: boolean;
-    readonly mfaIssuer: string;
+    readonly refreshCookie: RefreshCookiePolicy;
+    /** TEMPORARY dev-only fixed emailed code (DEV_FIXED_OTP); undefined = random codes. */
+    readonly devFixedOtp: string | undefined;
   };
 
   readonly crypto: {
@@ -83,25 +83,16 @@ export class AppConfig {
     this.database = {
       url: env.DATABASE_URL,
       poolMax: env.DATABASE_POOL_MAX,
-      authUrl: env.AUTH_DATABASE_URL,
-      authPoolMax: env.AUTH_DATABASE_POOL_MAX,
     };
 
     this.auth = {
       jwtPrivateKeyPem: env.JWT_PRIVATE_KEY,
       jwtPublicKeyPem: env.JWT_PUBLIC_KEY,
-      jwtKeyId: env.JWT_KEY_ID,
-      jwtPreviousKey:
-        env.JWT_PREVIOUS_KEY_ID && env.JWT_PREVIOUS_PUBLIC_KEY
-          ? { keyId: env.JWT_PREVIOUS_KEY_ID, publicKeyPem: env.JWT_PREVIOUS_PUBLIC_KEY }
-          : undefined,
-      jwtIssuer: env.JWT_ISSUER,
-      jwtAudience: env.JWT_AUDIENCE,
       accessTokenTtlSeconds: env.ACCESS_TOKEN_TTL_SECONDS,
       sessionIdleTimeoutMs: env.SESSION_IDLE_TIMEOUT_MINUTES * 60_000,
       sessionAbsoluteTimeoutMs: env.SESSION_ABSOLUTE_TIMEOUT_HOURS * 3_600_000,
-      cookieSecure: env.COOKIE_SECURE,
-      mfaIssuer: env.MFA_ISSUER,
+      refreshCookie: { secure: env.COOKIE_SECURE, sameSite: env.COOKIE_SAME_SITE },
+      devFixedOtp: env.DEV_FIXED_OTP,
     };
 
     this.crypto = {

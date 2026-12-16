@@ -5,8 +5,10 @@ import type { AppConfig } from '../../config/app-config.js';
 
 export interface MailMessage {
   readonly to: string;
+  readonly cc?: readonly string[];
   readonly subject: string;
   readonly text: string;
+  readonly html?: string;
 }
 
 /** Delivers one message. Called only by MailOutboxWorker, never on a request path. */
@@ -31,7 +33,10 @@ export class LogMailTransport extends MailTransport {
   }
 
   async send(message: MailMessage): Promise<void> {
-    this.logger.warn(`[DEV MAIL — not sent] from=${this.from} to=${message.to} subject="${message.subject}"\n${message.text}`);
+    const cc = message.cc?.length ? ` cc=${message.cc.join(',')}` : '';
+    this.logger.warn(
+      `[DEV MAIL — not sent] from=${this.from} to=${message.to}${cc} subject="${message.subject}"\n${message.text}`,
+    );
   }
 }
 
@@ -58,8 +63,15 @@ export class AcsMailTransport extends MailTransport {
     const poller = await this.client.beginSend(
       {
         senderAddress: this.config.mail.from,
-        content: { subject: message.subject, plainText: message.text },
-        recipients: { to: [{ address: message.to }] },
+        content: {
+          subject: message.subject,
+          plainText: message.text,
+          ...(message.html ? { html: message.html } : {}),
+        },
+        recipients: {
+          to: [{ address: message.to }],
+          ...(message.cc?.length ? { cc: message.cc.map((address) => ({ address })) } : {}),
+        },
         disableUserEngagementTracking: true,
       },
       { abortSignal },

@@ -8,15 +8,16 @@ interface EligibilityInput {
   readonly dealer: { readonly status: DealerStatus } | null;
 }
 
-const APPROVED_DEALER_ROLES: ReadonlySet<UserRole> = new Set(['DEALER_USER', 'DEALER_ADMIN']);
-
 /**
  * Whether an account may hold a session. Checked at sign-in AND on every
  * authenticated request, so suspending a user or a dealership is immediate.
+ *
+ * A dealer signs in while its application is open, approved or rejected: what it
+ * may do then follows the dealership's status (browse while pending, buy once
+ * approved and not stopped). Only a suspended dealership is shut out.
  */
 export function signInBlockReason(user: EligibilityInput): SignInBlock | null {
   if (user.status !== 'ACTIVE') return 'account_not_active';
-  if (user.dealer?.status === 'SUSPENDED') return 'dealer_not_active';
-  if (APPROVED_DEALER_ROLES.has(user.role) && user.dealer?.status !== 'APPROVED') return 'dealer_not_active';
+  if (user.role === 'DEALER' && (!user.dealer || user.dealer.status === 'SUSPENDED')) return 'dealer_not_active';
   return null;
 }

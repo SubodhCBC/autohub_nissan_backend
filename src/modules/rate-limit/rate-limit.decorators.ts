@@ -15,3 +15,6 @@ export const SensitiveRateLimit = () =>
 
 /** File uploads (CPU, storage and malware-scan cost): 30 per hour per user. */
 export const UploadRateLimit = () => Throttle({ default: { limit: 30, ttl: 60 * MINUTE } });
+
+/** Admin batch photo uploads (up to 20 files per batch request): 60 requests per hour. */
+export const BatchUploadRateLimit = () => Throttle({ default: { limit: 60, ttl: 60 * MINUTE } });

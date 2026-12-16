@@ -36,6 +36,23 @@ export interface InspectedFile {
   readonly extension: string;
   /** Bytes to store: images are re-encoded, which drops EXIF/GPS and any appended payload. */
   readonly data: Buffer;
+  /** Pixel size of an image as displayed; null for documents. */
+  readonly image: ImageSize | null;
+}
+
+export interface ImageSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+/** Image types a browser may upload straight to storage (documents always go through the API). */
+const DIRECT_UPLOAD_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
+export type DirectUploadContentType = (typeof DIRECT_UPLOAD_TYPES)[number];
+
+export interface InspectedDirectUpload {
+  readonly contentType: DirectUploadContentType;
+  readonly extension: string;
+  readonly image: ImageSize;
 }
 
 export async function inspectAndSanitize(buffer: Buffer): Promise<InspectedFile> {
@@ -46,8 +63,29 @@ export async function inspectAndSanitize(buffer: Buffer): Promise<InspectedFile>
   const contentType = detected.mime as AllowedMime;
   const { extension, kind } = ALLOWED_TYPES[contentType];
 
-  const data = kind === 'image' ? await reencodeImage(buffer, contentType) : assertSafePdf(buffer);
-  return { contentType, extension, data };
+  if (kind === 'document') return { contentType, extension, data: assertSafePdf(buffer), image: null };
+  return { contentType, extension, ...(await reencodeImage(buffer, contentType)) };
+}
+
+/**
+ * Checks a photo the browser uploaded straight to storage. It is NOT re-encoded (that would mean
+ * uploading it again from the server), so EXIF metadata stays; the type is still decided by the
+ * real content, and the whole image must decode. Throws `RejectedFileError` otherwise.
+ */
+export async function inspectDirectUpload(buffer: Buffer): Promise<InspectedDirectUpload> {
+  const detected = await fileTypeFromBuffer(buffer);
+  const contentType = DIRECT_UPLOAD_TYPES.find((type) => type === detected?.mime);
+  if (!contentType) throw new RejectedFileError('Unsupported file type. Allowed: JPEG, PNG, WebP.');
+  try {
+    // A full decode (not just the header) so a truncated or corrupt photo is refused now.
+    const { info } = await sharp(buffer, { failOn: 'error', limitInputPixels: MAX_IMAGE_PIXELS })
+      .rotate()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    return { contentType, extension: ALLOWED_TYPES[contentType].extension, image: { width: info.width, height: info.height } };
+  } catch {
+    throw new RejectedFileError('The image could not be processed');
+  }
 }
 
 /**
@@ -55,17 +93,17 @@ export async function inspectAndSanitize(buffer: Buffer): Promise<InspectedFile>
  * writes a fresh file without metadata (sharp drops EXIF, GPS, XMP and ICC
  * comments unless asked to keep them).
  */
-async function reencodeImage(buffer: Buffer, contentType: AllowedMime): Promise<Buffer> {
+async function reencodeImage(buffer: Buffer, contentType: AllowedMime): Promise<{ data: Buffer; image: ImageSize }> {
   try {
     const pipeline = sharp(buffer, { failOn: 'error', limitInputPixels: MAX_IMAGE_PIXELS }).rotate();
-    switch (contentType) {
-      case 'image/jpeg':
-        return await pipeline.jpeg({ quality: 90 }).toBuffer();
-      case 'image/png':
-        return await pipeline.png().toBuffer();
-      default:
-        return await pipeline.webp({ quality: 90 }).toBuffer();
-    }
+    const encoded =
+      contentType === 'image/jpeg'
+        ? pipeline.jpeg({ quality: 90 })
+        : contentType === 'image/png'
+          ? pipeline.png()
+          : pipeline.webp({ quality: 90 });
+    const { data, info } = await encoded.toBuffer({ resolveWithObject: true });
+    return { data, image: { width: info.width, height: info.height } };
   } catch {
     throw new RejectedFileError('The image could not be processed');
   }

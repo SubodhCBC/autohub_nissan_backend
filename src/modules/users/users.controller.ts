@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { AnyAuthenticatedUser, RequirePermissions } from '../authorization/access.decorators.js';
 import { Permission } from '../authorization/permissions.js';
@@ -6,12 +6,16 @@ import {
   createUserSchema,
   listUsersQuerySchema,
   type ListUsersQuery,
+  updateUserSchema,
   updateUserStatusSchema,
   userIdParamSchema,
   type CreateUserInput,
+  type UpdateUserInput,
   type UpdateUserStatusInput,
 } from './users.schemas.js';
 import { UsersService } from './users.service.js';
+import { ApiCreated, ApiOk } from '../../common/openapi/api-responses.js';
+import { currentUserResponseSchema, pageOf, userResponseSchema } from '../../common/openapi/response-schemas.js';
 
 @ApiTags('users')
 @ApiBearerAuth()
@@ -21,36 +25,51 @@ export class UsersController {
 
   @Get('me')
   @AnyAuthenticatedUser()
+  @ApiOk(currentUserResponseSchema)
   me() {
     return this.users.me();
   }
 
   @Get()
   @RequirePermissions(Permission.UsersRead)
+  @ApiOk(pageOf(userResponseSchema))
   list(@Query({ schema: listUsersQuerySchema }) query: ListUsersQuery) {
     return this.users.list(query);
   }
 
   @Post()
   @RequirePermissions(Permission.UsersManage)
+  @ApiCreated(userResponseSchema)
   create(@Body({ schema: createUserSchema }) body: CreateUserInput) {
     return this.users.create(body);
   }
 
+  /** Name, role and dealership. Email (the sign-in identity) is not editable. */
+  @Patch(':id')
+  @RequirePermissions(Permission.UsersManage)
+  @ApiOk(userResponseSchema)
+  update(
+    @Param('id', { schema: userIdParamSchema }) id: string,
+    @Body({ schema: updateUserSchema }) body: UpdateUserInput,
+  ) {
+    return this.users.update(id, body);
+  }
+
+  /** Only accounts with no purchases, uploaded files or saved photos; otherwise 409 (suspend instead). */
+  @Delete(':id')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @RequirePermissions(Permission.UsersManage)
+  remove(@Param('id', { schema: userIdParamSchema }) id: string): Promise<void> {
+    return this.users.remove(id);
+  }
+
   @Patch(':id/status')
   @RequirePermissions(Permission.UsersManage)
+  @ApiOk(userResponseSchema)
   updateStatus(
     @Param('id', { schema: userIdParamSchema }) id: string,
     @Body({ schema: updateUserStatusSchema }) body: UpdateUserStatusInput,
   ) {
     return this.users.updateStatus(id, body);
-  }
-
-  /** For a user who lost their authenticator and recovery codes. */
-  @Post(':id/mfa/reset')
-  @HttpCode(HttpStatus.OK)
-  @RequirePermissions(Permission.UsersManage)
-  resetMfa(@Param('id', { schema: userIdParamSchema }) id: string) {
-    return this.users.resetMfa(id);
   }
 }

@@ -12,23 +12,17 @@ export const loginSchema = z.strictObject({
 });
 export type LoginInput = z.infer<typeof loginSchema>;
 
-export const mfaVerifySchema = z.strictObject({
+export const loginVerifySchema = z.strictObject({
   challengeToken: opaqueToken,
-  /** A 6-digit TOTP code or a recovery code (XXXX-XXXX-XXXX-XXXX). */
-  code: z.string().trim().min(6).max(24),
-});
-export type MfaVerifyInput = z.infer<typeof mfaVerifySchema>;
-
-export const mfaEnrollmentStartSchema = z.strictObject({
-  challengeToken: opaqueToken,
-});
-export type MfaEnrollmentStartInput = z.infer<typeof mfaEnrollmentStartSchema>;
-
-export const mfaEnrollmentConfirmSchema = z.strictObject({
-  challengeToken: opaqueToken,
+  /** The 6-digit code emailed at sign-in. */
   code: sixDigitCode,
 });
-export type MfaEnrollmentConfirmInput = z.infer<typeof mfaEnrollmentConfirmSchema>;
+export type LoginVerifyInput = z.infer<typeof loginVerifySchema>;
+
+export const loginResendSchema = z.strictObject({
+  challengeToken: opaqueToken,
+});
+export type LoginResendInput = z.infer<typeof loginResendSchema>;
 
 export const forgotPasswordSchema = z.strictObject({
   email: emailSchema,

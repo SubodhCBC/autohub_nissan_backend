@@ -1,8 +1,8 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { RequestContext } from '../../common/context/request-context.js';
-import { toCursorPage, type CursorPage } from '../../common/http/pagination.js';
+import { toCursorPage, toNumberedPage, type Page } from '../../common/http/pagination.js';
 import { DatabaseService, type Tx } from '../../database/database.service.js';
-import { isUniqueViolation } from '../../database/prisma-errors.js';
+import { isForeignKeyViolation, isUniqueViolation } from '../../database/prisma-errors.js';
 import { AuditAction } from '../audit/audit-actions.js';
 import { AuditService } from '../audit/audit.service.js';
 import { MailService } from '../mail/mail.service.js';
@@ -14,15 +14,21 @@ import {
   type UserResponse,
 } from './user.response.js';
 import { UsersRepository, type UserRecord } from './users.repository.js';
-import type { CreateUserInput, ListUsersQuery, UpdateUserStatusInput } from './users.schemas.js';
+import {
+  isDealerRole,
+  type CreateUserInput,
+  type ListUsersQuery,
+  type UpdateUserInput,
+  type UpdateUserStatusInput,
+} from './users.schemas.js';
 
 /**
  * User administration. Runs as the current user, so PostgreSQL RLS decides
  * which rows are visible: staff see everyone, a dealer admin sees only their
  * own dealership, everyone else sees only themselves.
  *
- * Every change to a platform administrator (created, suspended, reactivated,
- * MFA reset) also emails every OTHER active administrator, so one compromised
+ * Every change to a platform administrator (created, suspended, reactivated)
+ * also emails every OTHER active administrator, so one compromised
  * admin account cannot quietly create or disable admins.
  */
 @Injectable()
@@ -40,14 +46,17 @@ export class UsersService {
     return this.db.asCurrentUser(async (tx) => {
       const user = await this.users.findById(tx, principal.userId);
       if (!user) throw new NotFoundException();
-      return toCurrentUserResponse(user);
+      return toCurrentUserResponse(user, await this.users.dealerPurchasingState(tx, user.dealerId));
     });
   }
 
-  list(query: ListUsersQuery): Promise<CursorPage<UserResponse>> {
-    return this.db.asCurrentUser(async (tx) =>
-      toCursorPage(await this.users.list(tx, query), query.limit, toUserResponse),
-    );
+  list(query: ListUsersQuery): Promise<Page<UserResponse>> {
+    return this.db.asCurrentUser(async (tx) => {
+      const { rows, total } = await this.users.list(tx, query);
+      return total !== undefined
+        ? toNumberedPage(rows.map(toUserResponse), total, query.page!)
+        : toCursorPage(rows, query.limit, toUserResponse);
+    });
   }
 
   /**
@@ -92,6 +101,105 @@ export class UsersService {
     return toUserResponse(user);
   }
 
+  /**
+   * Edits name, role and dealership. A dealer role needs a dealership and a platform role must not
+   * have one, judged on the account as it will be after the change. An administrator cannot change
+   * their own role (no self-demotion that locks the platform out). Tokens carry no role, so a new
+   * role applies on the user's next request.
+   */
+  async update(userId: string, input: UpdateUserInput): Promise<UserResponse> {
+    const principal = this.requirePrincipal();
+    if (userId === principal.userId && (input.role !== undefined || input.dealerId !== undefined)) {
+      throw new BadRequestException('You cannot change the role or dealership of your own account');
+    }
+
+    const user = await this.db.asCurrentUser(async (tx) => {
+      const existing = await this.users.findById(tx, userId);
+      if (!existing) throw new NotFoundException();
+
+      const role = input.role ?? existing.role;
+      const dealerId = input.dealerId !== undefined ? input.dealerId : existing.dealerId;
+      if (isDealerRole(role) !== (dealerId !== null)) {
+        throw new BadRequestException('The DEALER role requires a dealerId; other roles must not have one');
+      }
+      if (input.dealerId && !(await tx.dealer.findUnique({ where: { id: input.dealerId }, select: { id: true } }))) {
+        throw new BadRequestException('Unknown dealer');
+      }
+
+      const changes = {
+        ...(input.fullName !== undefined && input.fullName !== existing.fullName ? { fullName: input.fullName } : {}),
+        ...(role !== existing.role ? { role } : {}),
+        ...(dealerId !== existing.dealerId ? { dealerId } : {}),
+      };
+      if (Object.keys(changes).length === 0) return existing;
+
+      const updated = await this.users.update(tx, userId, changes);
+      await this.audit.record(tx, {
+        action: AuditAction.UserUpdated,
+        outcome: 'SUCCESS',
+        target: { type: 'user', id: userId },
+        metadata: {
+          updatedFields: Object.keys(changes),
+          ...(changes.role ? { roleFrom: existing.role, roleTo: changes.role } : {}),
+          ...('dealerId' in changes ? { dealerFrom: existing.dealerId, dealerTo: dealerId } : {}),
+        },
+      });
+      if (changes.role && (existing.role === 'AUTOHUB_ADMIN' || changes.role === 'AUTOHUB_ADMIN')) {
+        await this.alertOtherAdmins(tx, [principal.userId, userId], {
+          subject: 'AutoHub administrator role changed',
+          text: `${principal.email} changed the role of ${existing.email} from ${existing.role} to ${changes.role}.`,
+        });
+      }
+      return updated;
+    });
+    return toUserResponse(user);
+  }
+
+  /**
+   * Deletes an account that has no business history. A user who bought a vehicle, uploaded a file
+   * or saved queued photos keeps their account so those records stay attributable: 409, suspend
+   * instead. Sessions and MFA material go with the account (FK cascade).
+   */
+  async remove(userId: string): Promise<void> {
+    const principal = this.requirePrincipal();
+    if (userId === principal.userId) {
+      throw new BadRequestException('You cannot delete your own account');
+    }
+
+    const inUse = new ConflictException(
+      'This user has purchases, uploaded files or saved photos and cannot be deleted. Suspend the account instead.',
+    );
+    await this.db.asCurrentUser(async (tx) => {
+      const existing = await this.users.findById(tx, userId);
+      if (!existing) throw new NotFoundException();
+
+      const history = await this.users.historyCounts(tx, userId);
+      if (Object.values(history).some((count) => count > 0)) throw inUse;
+      let deleted: number;
+      try {
+        deleted = await this.users.delete(tx, userId);
+      } catch (error) {
+        // A reference the counts above could not see (another table, or rows hidden by RLS).
+        if (isForeignKeyViolation(error)) throw inUse;
+        throw error;
+      }
+      if (deleted !== 1) throw new NotFoundException();
+
+      await this.audit.record(tx, {
+        action: AuditAction.UserDeleted,
+        outcome: 'SUCCESS',
+        target: { type: 'user', id: userId },
+        metadata: { role: existing.role, status: existing.status, dealerId: existing.dealerId },
+      });
+      if (existing.role === 'AUTOHUB_ADMIN') {
+        await this.alertOtherAdmins(tx, [principal.userId], {
+          subject: 'AutoHub administrator deleted',
+          text: `${principal.email} deleted the administrator account ${existing.email}.`,
+        });
+      }
+    });
+  }
+
   async updateStatus(userId: string, { status }: UpdateUserStatusInput): Promise<UserResponse> {
     const principal = this.requirePrincipal();
     if (userId === principal.userId) {
@@ -125,64 +233,20 @@ export class UsersService {
     return toUserResponse(user);
   }
 
-  /**
-   * Admin-assisted recovery for a user who lost their authenticator AND their
-   * recovery codes. Removes the factor, signs the user out everywhere, and the
-   * next sign-in requires a fresh enrolment. The user is told by email.
-   */
-  async resetMfa(userId: string): Promise<UserResponse> {
-    const principal = this.requirePrincipal();
-    if (userId === principal.userId) {
-      throw new BadRequestException('You cannot reset MFA on your own account');
-    }
-    // Visibility (and therefore permission to act) is decided by RLS as the caller.
-    const target = await this.db.asCurrentUser((tx) => this.users.findById(tx, userId));
-    if (!target) throw new NotFoundException();
-
-    const updated = await this.db.asSystem(async (tx) => {
-      await this.users.resetMfa(tx, userId);
-      await this.sessions.revokeAllForUser(tx, userId, 'mfa_reset');
-      await tx.authChallenge.updateMany({
-        where: { userId, purpose: { in: ['MFA_VERIFY', 'MFA_ENROLL'] }, consumedAt: null },
-        data: { consumedAt: new Date() },
-      });
-      await this.audit.record(tx, {
-        action: AuditAction.UserMfaReset,
-        outcome: 'SUCCESS',
-        target: { type: 'user', id: userId },
-      });
-      await this.mail.enqueue(tx, {
-        to: target.email,
-        subject: 'Two-step verification was reset on your AutoHub account',
-        text:
-          'An AutoHub administrator reset two-step verification on your account. ' +
-          'You will be asked to set up your authenticator app the next time you sign in.\n\n' +
-          'If you did not ask for this, contact your AutoHub administrator immediately.',
-      });
-      if (target.role === 'AUTOHUB_ADMIN') {
-        await this.alertOtherAdmins(tx, [principal.userId, userId], {
-          subject: 'AutoHub administrator MFA reset',
-          text: `${principal.email} reset two-step verification for administrator ${target.email}.`,
-        });
-      }
-      return this.users.findById(tx, userId);
-    });
-    if (!updated) throw new NotFoundException();
-    return toUserResponse(updated);
-  }
-
   private async alertOtherAdmins(
     tx: Tx,
     exceptUserIds: readonly string[],
     message: { readonly subject: string; readonly text: string },
   ): Promise<void> {
-    for (const to of await this.users.activeAdminEmails(tx, exceptUserIds)) {
-      await this.mail.enqueue(tx, {
+    const recipients = await this.users.activeAdminEmails(tx, exceptUserIds);
+    await this.mail.enqueueMany(
+      tx,
+      recipients.map((to) => ({
         to,
         subject: message.subject,
         text: `${message.text}\n\nIf this was not expected, review the audit log and contact your security team.`,
-      });
-    }
+      })),
+    );
   }
 
   private requirePrincipal() {

@@ -52,8 +52,18 @@ export class BlobStorageService implements OnModuleInit {
     if (this.usesEntraAuth) return; // Azure containers are provisioned by infrastructure-as-code.
     // Local emulator only: create private containers on first run.
     const { quarantineContainer, cleanContainer } = this.config.storage;
-    for (const name of [quarantineContainer, cleanContainer]) {
-      await this.client.getContainerClient(name).createIfNotExists();
+    try {
+      for (const name of [quarantineContainer, cleanContainer]) {
+        await this.client.getContainerClient(name).createIfNotExists();
+      }
+    } catch (error) {
+      if ((error as { code?: string }).code === 'ECONNREFUSED') {
+        throw new Error(
+          `Blob storage emulator is not reachable at ${this.client.url}. Start Docker Desktop, then run \`docker compose up -d\` to start Azurite.`,
+          { cause: error },
+        );
+      }
+      throw error;
     }
     this.logger.warn('Using a storage connection string (local development only)');
   }
@@ -93,9 +103,70 @@ export class BlobStorageService implements OnModuleInit {
     await source.deleteIfExists();
   }
 
+  /** Deletes a blob; a blob that is already gone is not an error. */
+  async delete(container: string, blobName: string): Promise<void> {
+    await this.client.getContainerClient(container).getBlockBlobClient(blobName).deleteIfExists();
+  }
+
   /** Readiness: the clean container is reachable with the configured identity. */
   async ping(): Promise<void> {
     await this.client.getContainerClient(this.config.storage.cleanContainer).getProperties();
+  }
+
+  /**
+   * A short-lived URL the browser can PUT one new blob to. Create-only (`c`): it cannot read,
+   * list, delete or overwrite, so once the blob exists (and has been checked) it cannot be swapped.
+   * A SAS cannot cap the size: the caller checks the blob before using it.
+   */
+  async createUploadUrl(container: string, blobName: string, options: { ttlSeconds: number }): Promise<SignedUrl> {
+    const blob = this.client.getContainerClient(container).getBlobClient(blobName);
+    const startsOn = new Date(Date.now() - SAS_CLOCK_SKEW_MS);
+    const expiresOn = new Date(Date.now() + options.ttlSeconds * 1000);
+    const sasOptions = { containerName: container, blobName, permissions: BlobSASPermissions.parse('c'), startsOn, expiresOn };
+
+    if (!this.usesEntraAuth) {
+      const url = await blob.generateSasUrl({ ...sasOptions, protocol: SASProtocol.HttpsAndHttp });
+      return { url, expiresAt: expiresOn };
+    }
+    const sas = generateBlobSASQueryParameters(
+      { ...sasOptions, protocol: SASProtocol.Https },
+      await this.getDelegationKey(),
+      this.client.accountName,
+    );
+    return { url: `${blob.url}?${sas.toString()}`, expiresAt: expiresOn };
+  }
+
+  /** Size and ETag of a blob, or null when it does not exist (yet). */
+  async getBlobInfo(container: string, blobName: string): Promise<{ sizeBytes: number; etag: string } | null> {
+    try {
+      const properties = await this.client.getContainerClient(container).getBlockBlobClient(blobName).getProperties();
+      return { sizeBytes: properties.contentLength ?? 0, etag: properties.etag! };
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Downloads a blob, provided it is still the version with `etag`. The caller has checked its size
+   * (`getBlobInfo`) first, so the whole blob fits in memory.
+   */
+  async download(container: string, blobName: string, etag: string): Promise<Buffer> {
+    return this.client
+      .getContainerClient(container)
+      .getBlockBlobClient(blobName)
+      .downloadToBuffer(0, undefined, { conditions: { ifMatch: etag } });
+  }
+
+  /**
+   * Replaces the headers a browser set on its upload with ones the server chose: the content type
+   * detected from the bytes, and `attachment` so the blob is never rendered as a page.
+   */
+  async setHeaders(container: string, blobName: string, etag: string, contentType: string): Promise<void> {
+    await this.client
+      .getContainerClient(container)
+      .getBlockBlobClient(blobName)
+      .setHTTPHeaders({ blobContentType: contentType, blobContentDisposition: 'attachment' }, { conditions: { ifMatch: etag } });
   }
 
   /** A read-only, short-lived download URL for exactly one blob. */

@@ -8,12 +8,22 @@ import { AuthModule } from './modules/auth/auth.module.js';
 import { AuthenticationGuard } from './modules/auth/guards/authentication.guard.js';
 import { AuthorizationModule } from './modules/authorization/authorization.module.js';
 import { PermissionsGuard } from './modules/authorization/permissions.guard.js';
+import { DashboardModule } from './modules/dashboard/dashboard.module.js';
+import { DealersModule } from './modules/dealers/dealers.module.js';
 import { FilesModule } from './modules/files/files.module.js';
 import { HealthModule } from './modules/health/health.module.js';
 import { MailModule } from './modules/mail/mail.module.js';
 import { MaintenanceModule } from './modules/maintenance/maintenance.module.js';
+import { NotificationsModule } from './modules/notifications/notifications.module.js';
+import { PricingModule } from './modules/pricing/pricing.module.js';
+import { PurchasesModule } from './modules/purchases/purchases.module.js';
+import { SearchModule } from './modules/search/search.module.js';
+import { IdempotencyModule } from './modules/idempotency/idempotency.module.js';
 import { RateLimitModule } from './modules/rate-limit/rate-limit.module.js';
+import { SettingsModule } from './modules/settings/settings.module.js';
 import { UsersModule } from './modules/users/users.module.js';
+import { VehicleImportModule } from './modules/vehicle-import/vehicle-import.module.js';
+import { VehiclesModule } from './modules/vehicles/vehicles.module.js';
 
 @Module({
   imports: [
@@ -29,6 +39,16 @@ import { UsersModule } from './modules/users/users.module.js';
     AuditModule,
     UsersModule,
     FilesModule,
+    PricingModule,
+    SettingsModule,
+    DealersModule,
+    VehiclesModule,
+    VehicleImportModule,
+    PurchasesModule,
+    SearchModule,
+    IdempotencyModule,
+    NotificationsModule,
+    DashboardModule,
     HealthModule,
   ],
   providers: [

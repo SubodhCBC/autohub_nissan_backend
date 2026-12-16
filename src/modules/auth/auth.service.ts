@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Injectable, UnauthorizedException } from '@nestjs/common';
 import { RequestContext } from '../../common/context/request-context.js';
 import { DatabaseService, type Tx } from '../../database/database.service.js';
 import { AuditAction } from '../audit/audit-actions.js';
@@ -9,7 +9,6 @@ import { SessionsService } from '../sessions/sessions.service.js';
 import { toCurrentUserResponse, type CurrentUserResponse } from '../users/user.response.js';
 import { UsersRepository, type UserForSignIn } from '../users/users.repository.js';
 import { ChallengesService } from './challenges/challenges.service.js';
-import { MfaService, type MfaEnrollment, type MfaMethod } from './mfa/mfa.service.js';
 import { PasswordHasher } from './password/password-hasher.service.js';
 import { passwordPolicyViolations } from './password/password-policy.js';
 import { signInBlockReason } from './sign-in-eligibility.js';
@@ -17,13 +16,15 @@ import { SignInThrottle } from './sign-in-throttle.service.js';
 import { AccessTokenService } from './tokens/access-token.service.js';
 
 /**
- * Consecutive failures (password or MFA) from ALL clients before the account
- * itself is locked. A single client is blocked much earlier, after
+ * Consecutive failures (password or sign-in code) from ALL clients before the
+ * account itself is locked. A single client is blocked much earlier, after
  * MAX_FAILURES_PER_CLIENT (see SignInThrottle), so one attacker cannot lock
  * the real user out.
  */
 export const MAX_FAILED_SIGN_INS = 20;
 export const LOCKOUT_DURATION_MS = 15 * 60_000;
+/** One emailed sign-in code per minute per account (prevents mail bombing). */
+export const LOGIN_CODE_RESEND_COOLDOWN_MS = 60_000;
 
 /** One message for every sign-in failure: unknown email, wrong password, locked, suspended. */
 const INVALID_CREDENTIALS = 'Invalid email or password';
@@ -31,10 +32,17 @@ const INVALID_CHALLENGE = 'Invalid or expired verification code';
 const INVALID_SESSION = 'Session expired. Please sign in again.';
 
 export type LoginResult = {
-  /** MFA is mandatory: a password alone never yields a session. */
-  readonly next: 'MFA_VERIFY' | 'MFA_ENROLL';
+  /** A password alone never yields a session: a code is emailed on every sign-in. */
+  readonly next: 'OTP_VERIFY';
   readonly challengeToken: string;
+  /** Until when a code (the first or a resent one) can be entered for this sign-in. */
   readonly challengeExpiresAt: Date;
+  /** Until when the code just emailed is valid. */
+  readonly codeExpiresAt: Date;
+};
+
+export type LoginCodeResent = {
+  readonly codeExpiresAt: Date;
 };
 
 export interface AuthenticatedSession {
@@ -51,7 +59,7 @@ const failed = { ok: false } as const;
 const succeeded = <T>(value: T): Outcome<T> => ({ ok: true, value });
 
 /**
- * Sign-in orchestration: password → MFA (verify or mandatory enrolment) →
+ * Sign-in orchestration: password → 6-digit code emailed on every sign-in →
  * session, plus refresh, logout and password change.
  *
  * Failure paths return an `Outcome` instead of throwing inside the transaction,
@@ -65,7 +73,6 @@ export class AuthService {
     private readonly users: UsersRepository,
     private readonly sessions: SessionsService,
     private readonly challenges: ChallengesService,
-    private readonly mfa: MfaService,
     private readonly passwords: PasswordHasher,
     private readonly accessTokens: AccessTokenService,
     private readonly audit: AuditService,
@@ -109,16 +116,24 @@ export class AuthService {
         await this.users.rehashPassword(tx, user.id, await this.passwords.hash(password));
       }
 
-      const next = user.mfaEnabledAt ? 'MFA_VERIFY' : 'MFA_ENROLL';
-      const challenge = await this.challenges.issueToken(tx, user.id, next);
-      return succeeded({ next, challengeToken: challenge.token, challengeExpiresAt: challenge.expiresAt });
+      // A new sign-in replaces any earlier pending one for this account.
+      await this.challenges.invalidate(tx, user.id, ['MFA_VERIFY', 'LOGIN_OTP']);
+      const challenge = await this.challenges.issueToken(tx, user.id, 'MFA_VERIFY');
+      const codeExpiresAt = await this.sendLoginCode(tx, user);
+      return succeeded({
+        next: 'OTP_VERIFY',
+        challengeToken: challenge.token,
+        challengeExpiresAt: challenge.expiresAt,
+        codeExpiresAt,
+      });
     });
 
     if (!outcome.ok) throw new UnauthorizedException(INVALID_CREDENTIALS);
     return outcome.value;
   }
 
-  async verifyMfa(challengeToken: string, code: string): Promise<AuthenticatedSession> {
+  /** Step 2: the 6-digit code emailed at sign-in. A correct code opens the session. */
+  async verifyLoginCode(challengeToken: string, code: string): Promise<AuthenticatedSession> {
     const outcome = await this.db.asSystem(async (tx): Promise<Outcome<AuthenticatedSession>> => {
       const challenge = await this.challenges.findActiveByToken(tx, 'MFA_VERIFY', challengeToken);
       const user = challenge && (await this.users.findForSignInById(tx, challenge.userId));
@@ -126,68 +141,49 @@ export class AuthService {
       const lockState = await this.users.lockForSignIn(tx, user.id);
       if (!lockState || this.isLocked(lockState) || (await this.throttle.isBlocked(tx, user.id))) return failed;
 
-      const method = await this.mfa.verify(tx, user, code);
-      if (!method) {
+      // Expired or burnt code: nothing was guessed, so nothing is counted. The user can resend.
+      const otp = await this.challenges.findActiveOtp(tx, user.id, 'LOGIN_OTP');
+      if (!otp) return failed;
+
+      if (!this.challenges.otpMatches(otp, code)) {
+        await this.challenges.registerFailedAttempt(tx, otp);
+        // The sign-in itself also has a budget, so resending cannot buy more guesses.
         await this.challenges.registerFailedAttempt(tx, challenge);
-        await this.recordFailure(tx, user, 'invalid_mfa_code', { action: AuditAction.MfaFailed });
+        await this.recordFailure(tx, user, 'invalid_login_code', { action: AuditAction.MfaFailed });
         return failed;
       }
+      if (!(await this.challenges.consume(tx, otp.id))) return failed;
       if (!(await this.challenges.consume(tx, challenge.id))) return failed;
 
-      if (method === 'recovery-code') {
-        await this.audit.record(tx, { action: AuditAction.RecoveryCodeUsed, outcome: 'SUCCESS', actor: this.actorOf(user) });
-      }
-      return succeeded(await this.openSession(tx, user, method));
+      return succeeded(await this.openSession(tx, user));
     });
 
     if (!outcome.ok) throw new UnauthorizedException(INVALID_CHALLENGE);
     return outcome.value;
   }
 
-  /** Step 1 of mandatory enrolment: returns a new TOTP secret for the authenticator app. */
-  async beginMfaEnrollment(challengeToken: string): Promise<MfaEnrollment> {
-    const enrollment = await this.db.asSystem(async (tx) => {
-      const challenge = await this.challenges.findActiveByToken(tx, 'MFA_ENROLL', challengeToken);
+  /** Emails a fresh sign-in code for a pending sign-in (at most one per minute). */
+  async resendLoginCode(challengeToken: string): Promise<LoginCodeResent> {
+    const result = await this.db.asSystem(async (tx) => {
+      const challenge = await this.challenges.findActiveByToken(tx, 'MFA_VERIFY', challengeToken);
       const user = challenge && (await this.users.findForSignInById(tx, challenge.userId));
       if (!user || this.isLocked(user) || signInBlockReason(user)) return null;
-      return this.mfa.beginEnrollment(tx, user);
-    });
-    if (!enrollment) throw new UnauthorizedException(INVALID_CHALLENGE);
-    return enrollment;
-  }
 
-  /** Step 2: confirms the first code, enables MFA and signs the user in. */
-  async confirmMfaEnrollment(
-    challengeToken: string,
-    code: string,
-  ): Promise<AuthenticatedSession & { readonly recoveryCodes: string[] }> {
-    const outcome = await this.db.asSystem(async (tx) => {
-      const challenge = await this.challenges.findActiveByToken(tx, 'MFA_ENROLL', challengeToken);
-      const user = challenge && (await this.users.findForSignInById(tx, challenge.userId));
-      if (!challenge || !user || this.isLocked(user) || signInBlockReason(user)) return failed;
+      const lastIssuedAt = await this.challenges.lastOtpIssuedAt(tx, user.id, 'LOGIN_OTP');
+      const waitMs = lastIssuedAt ? LOGIN_CODE_RESEND_COOLDOWN_MS - (Date.now() - lastIssuedAt.getTime()) : 0;
+      if (waitMs > 0) return { retryAfterSeconds: Math.ceil(waitMs / 1000) };
 
-      const recoveryCodes = await this.mfa.confirmEnrollment(tx, user, code);
-      if (!recoveryCodes) {
-        await this.challenges.registerFailedAttempt(tx, challenge);
-        return failed;
-      }
-      if (!(await this.challenges.consume(tx, challenge.id))) return failed;
-
-      await this.audit.record(tx, { action: AuditAction.MfaEnrolled, outcome: 'SUCCESS', actor: this.actorOf(user) });
-      // First-login enrolment is trust-on-first-use. Telling the owner at once
-      // means an attacker who enrolled their own authenticator is noticed.
-      await this.mail.enqueue(tx, {
-        to: user.email,
-        subject: 'Two-step verification enabled on your AutoHub account',
-        text:
-          'Two-step verification was just enabled on your AutoHub account.\n\n' +
-          'If this was not you, contact your AutoHub administrator immediately.',
-      });
-      return succeeded({ ...(await this.openSession(tx, user, 'totp')), recoveryCodes });
+      return { codeExpiresAt: await this.sendLoginCode(tx, user) };
     });
 
-    if (!outcome.ok) throw new UnauthorizedException(INVALID_CHALLENGE);
-    return outcome.value;
+    if (!result) throw new UnauthorizedException(INVALID_CHALLENGE);
+    if ('retryAfterSeconds' in result) {
+      throw new HttpException(
+        `Please wait ${result.retryAfterSeconds} seconds before requesting another code`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    return result;
   }
 
   async refresh(refreshToken: string): Promise<AuthenticatedSession> {
@@ -269,7 +265,23 @@ export class AuthService {
 
   // --- internals ---------------------------------------------------------------
 
-  private async openSession(tx: Tx, user: UserForSignIn, mfaMethod: MfaMethod): Promise<AuthenticatedSession> {
+  /** Issues (or replaces) the sign-in code and queues the email. Returns when the code expires. */
+  private async sendLoginCode(tx: Tx, user: UserForSignIn): Promise<Date> {
+    const otp = await this.challenges.issueOtp(tx, user.id, 'LOGIN_OTP');
+    await this.mail.enqueue(tx, {
+      to: user.email,
+      subject: 'Your AutoHub sign-in code',
+      text:
+        `Your AutoHub sign-in code is ${otp.code}.\n` +
+        'It expires in 5 minutes and can be used once.\n\n' +
+        'If you did not just try to sign in, someone may know your password. ' +
+        'Change it now and tell your AutoHub administrator.',
+    });
+    await this.audit.record(tx, { action: AuditAction.LoginCodeSent, outcome: 'SUCCESS', actor: this.actorOf(user) });
+    return otp.expiresAt;
+  }
+
+  private async openSession(tx: Tx, user: UserForSignIn): Promise<AuthenticatedSession> {
     const context = RequestContext.current();
     await this.users.recordSuccessfulSignIn(tx, user.id);
     const { sessionId, refreshToken } = await this.sessions.start(tx, user.id, {
@@ -281,7 +293,7 @@ export class AuthService {
       outcome: 'SUCCESS',
       actor: this.actorOf(user),
       target: { type: 'session', id: sessionId },
-      metadata: { mfaMethod },
+      metadata: { mfaMethod: 'email-otp' },
     });
     return this.buildSession(tx, user, sessionId, refreshToken);
   }
@@ -295,12 +307,13 @@ export class AuthService {
     const access = await this.accessTokens.issue({ userId: user.id, sessionId });
     const profile = await this.users.findById(tx, user.id);
     if (!profile) throw new UnauthorizedException(INVALID_SESSION);
+    const dealer = await this.users.dealerPurchasingState(tx, profile.dealerId);
     return {
       accessToken: access.token,
       tokenType: 'Bearer',
       expiresIn: access.expiresIn,
       refreshToken,
-      user: toCurrentUserResponse(profile),
+      user: toCurrentUserResponse(profile, dealer),
     };
   }
 
@@ -331,7 +344,7 @@ export class AuthService {
     if (failures >= MAX_FAILED_SIGN_INS) {
       const lockedUntil = new Date(Date.now() + LOCKOUT_DURATION_MS);
       await this.users.lockUntil(tx, user.id, lockedUntil);
-      await this.challenges.invalidate(tx, user.id, ['MFA_VERIFY', 'MFA_ENROLL']);
+      await this.challenges.invalidate(tx, user.id, ['MFA_VERIFY', 'LOGIN_OTP']);
       await this.audit.record(tx, {
         action: AuditAction.AccountLocked,
         outcome: 'SUCCESS',

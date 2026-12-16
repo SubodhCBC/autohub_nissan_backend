@@ -21,7 +21,6 @@ const REDACTED_LOG_KEYS = [
   'challengeToken',
   'resetToken',
   'secret',
-  'recoveryCodes',
 ];
 
 async function bootstrap(): Promise<void> {

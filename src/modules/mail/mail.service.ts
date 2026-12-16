@@ -26,12 +26,28 @@ export class MailService {
   constructor(private readonly encryption: FieldEncryption) {}
 
   async enqueue(tx: Tx, message: MailMessage): Promise<void> {
-    const id = randomUUID();
-    const payload = JSON.stringify({ to: message.to, subject: message.subject, text: message.text });
+    await this.enqueueMany(tx, [message]);
+  }
+
+  /**
+   * Queues several messages with ONE insert, so a fan-out (e.g. an alert to every administrator)
+   * costs one database round trip however many recipients there are.
+   */
+  async enqueueMany(tx: Tx, messages: readonly MailMessage[]): Promise<void> {
+    if (messages.length === 0) return;
+    const data = messages.map((message) => {
+      const id = randomUUID();
+      const payload = JSON.stringify({
+        to: message.to,
+        ...(message.cc?.length ? { cc: [...message.cc] } : {}),
+        subject: message.subject,
+        text: message.text,
+        ...(message.html ? { html: message.html } : {}),
+      });
+      return { id, payloadCiphertext: this.encryption.encrypt(payload, outboxAad(id)) };
+    });
     // createMany = INSERT without RETURNING: writers may enqueue but, by RLS
     // design, only the SYSTEM-scoped worker can read the outbox back.
-    await tx.mailOutbox.createMany({
-      data: { id, payloadCiphertext: this.encryption.encrypt(payload, outboxAad(id)) },
-    });
+    await tx.mailOutbox.createMany({ data });
   }
 }

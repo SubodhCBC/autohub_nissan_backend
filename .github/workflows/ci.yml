@@ -56,10 +56,8 @@ jobs:
           set -a; . ./.env; set +a
           docker compose --profile postgres up -d --wait
 
-      - name: Migrate and enable the application roles
-        run: |
-          npm run db:migrate
-          npm run db:roles
+      - name: Migrate database
+        run: npm run db:migrate
 
       - name: End-to-end tests with coverage gate
         run: npm run test:e2e:cov
