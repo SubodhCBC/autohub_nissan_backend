@@ -39,6 +39,7 @@ When connecting the frontend to `/api/v1/auth/*`:
   - `POST /auth/login/verify` `{ challengeToken, code }` → returns `{ accessToken, tokenType, expiresIn, user }` + `Set-Cookie: ah_refresh` (`HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth`).
   - `POST /auth/login/resend` `{ challengeToken }` → `{ codeExpiresAt }`; 429 within a minute of the last code.
   - The code is valid 5 minutes; the sign-in (`challengeToken`) 10 minutes and 5 wrong codes in total. After that, start again at `/auth/login`.
+  - Errors: `401 "Invalid email or password"` for an unknown email, a wrong password or a locked account. With the **correct** password, a suspended account gets `403 "Your account has been suspended. Please contact your administrator."` and a dealer user whose dealership is suspended gets `403 "Your dealership has been suspended. Please contact Nissan or AutoHub to have it reinstated."`. Show `message` as sent.
   - `user` no longer has `mfaEnabled`, and `POST /users/:id/mfa/reset` is gone (no authenticator to reset).
 - **Frontend rules required by backend:**
   - Keep `accessToken` in memory only (never `localStorage` or `sessionStorage`).
@@ -378,6 +379,15 @@ Purchase responses (`vehicle`) add `lotNo`, `modelCode`, `doors`, `firstRegistra
 | `DELETE /users/:id` | — | 204. 404 if unknown. 400 for your own account. **409 if the user bought a vehicle, uploaded a file or saved queued photos**: suspend them instead (`PATCH /users/:id/status`), so the records stay attributable. Sessions are deleted with the account. Deleting an admin emails every other admin. |
 
 Both need `users:manage` (AutoHub admin). Dealer admins keep using `/dealers/me/users` for their own team. **Audit actions:** `users.updated`, `users.deleted`.
+
+Reads for the Users page and member page (`users:read`: AutoHub admin and read-only auditor; anyone else gets 403):
+
+| Route | Query | Result |
+| --- | --- | --- |
+| `GET /users/:id` | — | The list item plus `dealer: { id, legalTradingName } \| null` (null for every role but `DEALER`). 404 "User not found" when the id does not exist or the account was deleted; 400 for a malformed id. |
+| `GET /users/roles` | optional `status`, `search`, `dealerId` (same values as `GET /users`; `role` is rejected with 400) | `{ all, items: [{ role, label, count }] }`: every `UserRole` in display order (`AUTOHUB_ADMIN`, `READONLY_AUDITOR`, `HEIWA_AUTO`, `DEALER`, `NISSAN_FINANCIAL_SERVICES`, `NISSAN_NZ`), `count: 0` where there are none. `all` is the total for the same filters. Each `role` is accepted by `GET /users?role=`. |
+
+Audit log `actorRole` is a `UserRole` (or `null` for system actions), so Nissan actions carry `NISSAN_FINANCIAL_SERVICES` or `NISSAN_NZ`; `GET /audit-logs?actorRole=` accepts both.
 
 ### 8.4 Bulk-image upload log (`ImageUploadLog`, "Upload logs" tab)
 

@@ -20,6 +20,7 @@ For the team moving the Next.js portal (`SubodhCBC/autohub_nissan`) from `localS
 
 - `POST /auth/login/verify` with `{ challengeToken, code }` returns the session plus the refresh cookie.
 - "Resend code": `POST /auth/login/resend` with `{ challengeToken }`. It answers 429 (with the wait in the message) if asked again within a minute.
+- A wrong email or password answers 401 "Invalid email or password". With the correct password, a suspended account or a dealer user of a suspended dealership gets 403 with a message saying so; show `message` as sent.
 - A 401 on verify means the code or the sign-in expired or was used up (5 wrong codes): send the user back to the password step. Password reset is `forgot` → `verify-code` → `reset`. All flows are listed in the [README](../README.md#sign-in-flow-for-the-frontend).
 
 ## 2. Lists: paging, sorting, filters, counts
@@ -44,7 +45,7 @@ GET /api/v1/vehicles?page=2&limit=10&sort=price&dir=asc&fuelType=Gasoline,Hybrid
 | Dealer purchases | `GET /purchases` | `GET /purchases/counts` | Rows are limited to the dealer's own dealership. `buyer=` filters by who bought. Sort adds `fulfilment` and `eta`. |
 | Heiwa purchases | `GET /purchases` | `GET /purchases/counts` | `ATTENTION` follows Heiwa's rule: still PURCHASE_CONFIRMED. Sort adds `dealer` and `fob`. |
 | Admin dealers | `GET /dealers` (rows include `purchaseCount`) | `GET /dealers/counts` (`byTab`, `awaitingReview`, `setupIssues`) | `tab=PENDING\|RETURNED\|APPROVED\|REJECTED`, period `from/to` on approval time. Order is fixed, as in the UI. |
-| Audit log | `GET /audit-logs` | `GET /audit-logs/counts` (`byCategory`) | `category` uses the UI's categories; each row carries `category` and `actor { fullName, email }`. `search` also matches the actor's name and email. `actorRole=SYSTEM` selects background jobs. Export: `GET /audit-logs/export` (adds category, actor name and email columns). |
+| Audit log | `GET /audit-logs` | `GET /audit-logs/counts` (`byCategory`) | `category` uses the UI's categories; each row carries `category`, `actor { fullName, email }` and `changes: [{ field, label, from, to }]` (what each value was before and what it became; empty when nothing was edited). Show `label: from → to`; `null` means "not set". `search` also matches the actor's name and email. `actorRole=SYSTEM` selects background jobs. Export: `GET /audit-logs/export` (adds category, actor name and email, and a `changes` column). |
 | Upload logs | `GET /vehicles/photo-uploads` | — | Paged by batch, not by image row. Open one batch with `GET /vehicles/photo-uploads/:id` for photo links. |
 | Notifications | `GET /notifications` | — | Returns `unreadCount`. `POST /notifications/:id/read` and `POST /notifications/read-all`. |
 | Admin dashboard | `GET /dashboard/summary?preset=7D\|30D\|90D\|12M\|CUSTOM&from&to` | — | Day and month boundaries are New Zealand time; CUSTOM dates are NZ calendar days, To day included, in either order. Each `monthlySeries` item has `from`/`to` for opening that month's lists. `attentionTotal` and `endingSoonCounts` (`all`, `within6h`, `within24h`) are full counts; the lists are capped (20 and 200). Ending-soon rows carry `totalBuyPriceNZD` and `imageUrl`. CSV: `GET /dashboard/export`. |

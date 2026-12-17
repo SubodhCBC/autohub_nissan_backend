@@ -14,6 +14,7 @@ import { DatabaseService, type Tx } from '../../database/database.service.js';
 import type { AuditLog, AuditOutcome, Prisma, UserRole } from '../../generated/prisma/client.js';
 import { AuditOutcome as AuditOutcomeEnum, UserRole as UserRoleEnum } from '../../generated/prisma/enums.js';
 import { AuditAction } from './audit-actions.js';
+import { auditChangesOf, type AuditChangeView } from './audit-changes.js';
 import { AUDIT_CATEGORIES, auditActionsIn, auditCategoryOf, type AuditCategory } from './audit-categories.js';
 
 const auditFilterSchema = z.strictObject({
@@ -172,6 +173,7 @@ export class AuditService {
           'target_id',
           'ip_address',
           'request_id',
+          'changes',
           'metadata',
         ],
         rows.map((row) => [
@@ -187,6 +189,9 @@ export class AuditService {
           row.targetId ?? '',
           row.ipAddress ?? '',
           row.requestId ?? '',
+          auditChangesOf(row.metadata)
+            .map((c) => `${c.label}: ${c.from ?? '—'} → ${c.to ?? '—'}`)
+            .join('; '),
           row.metadata === null || row.metadata === undefined ? '' : JSON.stringify(row.metadata),
         ]),
       );
@@ -278,6 +283,8 @@ export interface AuditLogResponse {
   category: AuditCategory | null;
   /** Who acted; null for SYSTEM rows or a deleted user. */
   actor: ActorInfo | null;
+  /** What each changed value was before and what it became; empty when the action changed no values. */
+  changes: AuditChangeView[];
 }
 
 function toAuditLogResponse(row: AuditLog, actors: ReadonlyMap<string, ActorInfo>): AuditLogResponse {
@@ -295,5 +302,6 @@ function toAuditLogResponse(row: AuditLog, actors: ReadonlyMap<string, ActorInfo
     metadata: row.metadata,
     category: auditCategoryOf(row.action),
     actor: (row.actorUserId && actors.get(row.actorUserId)) || null,
+    changes: auditChangesOf(row.metadata),
   };
 }

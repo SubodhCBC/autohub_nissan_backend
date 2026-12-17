@@ -284,7 +284,7 @@ Lifting the dealership restriction does **not** lift restrictions on individual 
 | `POST /dealers/:id/suspend` | `{ "reason": "…" }` (required) | `200` Dealer (`status: SUSPENDED`, `suspension` set) | `409` "Only an approved dealer can be suspended." |
 | `POST /dealers/:id/reinstate` | Optional: `{ "note": "…" }` | `200` Dealer (`status: APPROVED`) | `409` "This dealer is not suspended." |
 
-Suspension signs every user of that dealership out at once, and they cannot sign in until the dealership is reinstated. If the dealership was also restricted, the restriction is still in place after reinstatement.
+Suspension signs every user of that dealership out at once, and they cannot sign in until the dealership is reinstated. When one of them tries to sign in with the correct password, `POST /auth/login` answers `403 "Your dealership has been suspended. Please contact Nissan or AutoHub to have it reinstated."` instead of the generic `401`. If the dealership was also restricted, the restriction is still in place after reinstatement.
 
 ### 6.6 Edit (NFS or NNZ)
 

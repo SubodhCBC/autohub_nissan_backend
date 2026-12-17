@@ -1,6 +1,11 @@
 import type { UserRole, UserStatus } from '../../generated/prisma/enums.js';
-import { toPurchasingResponse, type DealerPurchasingState, type PurchasingResponse } from '../dealers/dealer.response.js';
-import type { UserRecord } from './users.repository.js';
+import {
+  toPurchasingResponse,
+  type DealerPurchasingState,
+  type PurchasingResponse,
+} from '../dealers/dealer.response.js';
+import { USER_ROLE_LABELS, USER_ROLE_ORDER } from './user-roles.js';
+import type { UserDetailRecord, UserRecord } from './users.repository.js';
 
 /** The only user shape the API ever returns. */
 export interface UserResponse {
@@ -12,6 +17,17 @@ export interface UserResponse {
   dealerId: string | null;
   lastLoginAt: Date | null;
   createdAt: Date;
+}
+
+/** GET /users/{id}: the list item plus the dealership to show and link (null for platform roles). */
+export interface UserDetailResponse extends UserResponse {
+  dealer: { id: string; legalTradingName: string } | null;
+}
+
+/** GET /users/roles: one entry per role, in display order, zero where there are none. */
+export interface UserRoleCountsResponse {
+  all: number;
+  items: { role: UserRole; label: string; count: number }[];
 }
 
 /**
@@ -42,7 +58,10 @@ export function toUserResponse(user: UserRecord): UserResponse {
 
 export function toCurrentUserResponse(
   user: UserRecord,
-  dealer: { readonly dealer: DealerPurchasingState; readonly userRestricted: boolean } | null,
+  dealer: {
+    readonly dealer: DealerPurchasingState;
+    readonly userRestricted: boolean;
+  } | null,
 ): CurrentUserResponse {
   return {
     id: user.id,
@@ -52,6 +71,31 @@ export function toCurrentUserResponse(
     status: user.status,
     lastLoginAt: user.lastLoginAt,
     createdAt: user.createdAt,
-    purchasing: user.role === 'DEALER' && dealer ? toPurchasingResponse(dealer.dealer, dealer.userRestricted) : null,
+    purchasing:
+      user.role === 'DEALER' && dealer
+        ? toPurchasingResponse(dealer.dealer, dealer.userRestricted)
+        : null,
   };
+}
+
+export function toUserDetailResponse(
+  user: UserDetailRecord,
+): UserDetailResponse {
+  return {
+    ...toUserResponse(user),
+    dealer: user.dealer
+      ? { id: user.dealer.id, legalTradingName: user.dealer.legalName }
+      : null,
+  };
+}
+
+export function toUserRoleCountsResponse(
+  counts: ReadonlyMap<UserRole, number>,
+): UserRoleCountsResponse {
+  const items = USER_ROLE_ORDER.map((role) => ({
+    role,
+    label: USER_ROLE_LABELS[role],
+    count: counts.get(role) ?? 0,
+  }));
+  return { all: items.reduce((sum, item) => sum + item.count, 0), items };
 }

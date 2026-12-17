@@ -178,7 +178,7 @@ describe('Notifications, Admin Dashboard & Audit CSV Export (e2e)', () => {
     expect(auditCsv.headers['content-type']).toContain('text/csv');
     expect(auditCsv.headers['content-disposition']).toContain('attachment; filename="audit_log_');
     expect(auditCsv.text.split('\r\n')[0]).toBe(
-      'occurred_at,category,action,outcome,actor_user_id,actor_name,actor_email,actor_role,target_type,target_id,ip_address,request_id,metadata',
+      'occurred_at,category,action,outcome,actor_user_id,actor_name,actor_email,actor_role,target_type,target_id,ip_address,request_id,changes,metadata',
     );
     // Rows carry the actor's name and email, and searching by them finds the rows.
     const adminRow = auditCsv.text.split('\r\n').find((line) => line.includes(admin.id));

@@ -6,6 +6,7 @@ import type { Tx } from '../../database/database.service.js';
 import { DatabaseService } from '../../database/database.service.js';
 import { isUniqueViolation } from '../../database/prisma-errors.js';
 import { AuditAction } from '../audit/audit-actions.js';
+import { changesMetadata, fieldChanges } from '../audit/audit-changes.js';
 import { AuditService } from '../audit/audit.service.js';
 import { MailService } from '../mail/mail.service.js';
 import { PricingService } from '../pricing/pricing.service.js';
@@ -681,6 +682,7 @@ export class DealersService {
         metadata: {
           updatedFields,
           ...(isNissanRole(principal.role) ? { org: NISSAN_ORG_OF_ROLE[principal.role] } : {}),
+          ...changesMetadata(fieldChanges(existing, saved, updatedFields)),
         },
       });
       return saved;
@@ -736,6 +738,7 @@ export class DealersService {
         action: AuditAction.DealerContactUpdated,
         outcome: 'SUCCESS',
         target: { type: 'dealer', id: dealerId },
+        metadata: changesMetadata(fieldChanges(existing, saved, Object.keys(input))),
       });
       return saved;
     });

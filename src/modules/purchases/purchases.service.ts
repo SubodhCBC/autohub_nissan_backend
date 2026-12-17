@@ -12,6 +12,7 @@ import { DatabaseService } from '../../database/database.service.js';
 import { isUniqueViolation } from '../../database/prisma-errors.js';
 import type { FileStatus } from '../../generated/prisma/enums.js';
 import { AuditAction } from '../audit/audit-actions.js';
+import { changesMetadata, fieldChanges, toAuditValue } from '../audit/audit-changes.js';
 import { AuditService } from '../audit/audit.service.js';
 import { hasPermission, Permission } from '../authorization/permissions.js';
 import { MailService } from '../mail/mail.service.js';
@@ -415,6 +416,12 @@ export class PurchasesService {
           fromStatus: current.status,
           toStatus: next,
           ...(vesselName ? { vesselName } : {}),
+          ...changesMetadata([
+            { field: 'status', from: current.status, to: next },
+            ...(vesselName && vesselName !== current.vesselName
+              ? [{ field: 'vesselName', from: toAuditValue(current.vesselName), to: vesselName }]
+              : []),
+          ]),
         },
       });
 
@@ -458,6 +465,7 @@ export class PurchasesService {
         metadata: {
           purchaseNumber: updated.purchaseNumber,
           fields: Object.keys(normalized),
+          ...changesMetadata(fieldChanges(existing, updated, Object.keys(normalized))),
         },
       });
       const names = await this.purchases.findUserNames(tx, [updated.purchasedByUserId]);
