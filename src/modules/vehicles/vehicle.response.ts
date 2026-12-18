@@ -50,6 +50,8 @@ export interface DealerVehicleResponse {
   readonly driveType: string | null;
   readonly engineCc: number | null;
   readonly fuelEconomy: string | null;
+  /** Hatchback, Sedan, SUV, Wagon, MPV, Van, Ute or Kei. Set by the NFS Japan import; null for vehicles entered by hand. */
+  readonly bodyType: string | null;
   readonly auctionGrade: string | null;
   readonly interiorGrade: string | null;
   readonly exteriorGrade: string | null;
@@ -87,11 +89,19 @@ export interface DealerVehicleResponse {
 export interface AdminVehicleResponse extends DealerVehicleResponse {
   readonly carCostJPY: number;
   readonly stockReference: string | null;
+  /** Yard or bay in Japan where the vehicle is held (NFS Japan import). */
+  readonly yardLocation: string | null;
+  /** NFS Japan's own reference for the vehicle (NFS Japan import). */
+  readonly nfsReference: string | null;
   readonly priceBreakdown: LandedPriceBreakdown;
   readonly withdrawal: VehicleWithdrawalResponse | null;
   readonly soldToDealerId: string | null;
   /** Internal Autohub note. Present only for Autohub staff; never sent to dealers or Heiwa Auto. */
   readonly memo?: string | null;
+  /** Why the NFS Japan import wants an admin to check this vehicle. Autohub staff only. */
+  readonly importFlag?: string | null;
+  /** The import batch that last created or updated the vehicle; null if entered by hand. Autohub staff only. */
+  readonly importBatchId?: string | null;
 }
 
 export type VehicleResponse = AdminVehicleResponse | DealerVehicleResponse;
@@ -130,6 +140,7 @@ export function toVehicleResponse(
     driveType: vehicle.driveType,
     engineCc: vehicle.engineCc,
     fuelEconomy: vehicle.fuelEconomy,
+    bodyType: vehicle.bodyType,
     auctionGrade: vehicle.auctionGrade,
     interiorGrade: vehicle.interiorGrade,
     exteriorGrade: vehicle.exteriorGrade,
@@ -170,6 +181,8 @@ export function toVehicleResponse(
     ...base,
     carCostJPY: vehicle.carCostJPY,
     stockReference: vehicle.stockReference,
+    yardLocation: vehicle.yardLocation,
+    nfsReference: vehicle.nfsReference,
     priceBreakdown: options.priceBreakdown,
     withdrawal: vehicle.status === 'WITHDRAWN'
       ? {
@@ -180,6 +193,8 @@ export function toVehicleResponse(
         }
       : null,
     soldToDealerId: vehicle.soldToDealerId,
-    ...(options.includeMemo ? { memo: vehicle.memo } : {}),
+    ...(options.includeMemo
+      ? { memo: vehicle.memo, importFlag: vehicle.importFlag, importBatchId: vehicle.importBatchId }
+      : {}),
   };
 }

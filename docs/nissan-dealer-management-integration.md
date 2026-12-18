@@ -203,7 +203,7 @@ Roles: admin, auditor, NFS, NNZ.
 | Query | Values | Notes |
 | --- | --- | --- |
 | `section` | `requests` \| `lists` | `requests` = PENDING_APPROVAL + RETURNED_FOR_INFO. `lists` = APPROVED + SUSPENDED + REJECTED. |
-| `tab` | `PENDING` \| `RETURNED` \| `APPROVED` \| `REJECTED` | The existing admin tabs. `APPROVED` includes SUSPENDED. |
+| `tab` | `PENDING` \| `RETURNED` \| `APPROVED` \| `RESTRICTED` \| `SUSPENDED` \| `REJECTED` | `APPROVED` includes suspended and restricted dealers. `RESTRICTED` = APPROVED with purchases stopped (same as `restricted=true`); `SUSPENDED` = status SUSPENDED. Their counts: `restricted` and `byStatus.SUSPENDED` in `/dealers/counts` (not in `byTab`). |
 | `status` | any `DealerStatus` | |
 | `approval` | `awaiting-me` \| `approved-by-me` | **Nissan only**; other roles get `400`. `awaiting-me` = PENDING_APPROVAL and not yet approved by your organisation. |
 | `restricted` | `true` \| `false` | `true` = APPROVED and purchases stopped |

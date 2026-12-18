@@ -1,4 +1,4 @@
-import { Body, Controller, HttpCode, HttpStatus, Post, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
+import { Body, Controller, HttpCode, HttpStatus, Logger, Post, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { AppConfig } from '../../config/app-config.js';
@@ -47,6 +47,8 @@ import {
 @ApiTags('auth')
 @Controller('auth')
 export class AuthController {
+  private readonly logger = new Logger(AuthController.name);
+
   constructor(
     private readonly auth: AuthService,
     private readonly passwordReset: PasswordResetService,
@@ -90,10 +92,19 @@ export class AuthController {
   @ApiOk(sessionResponseSchema, 'New session; the cookie is rotated')
   async refresh(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
     const refreshToken = readRefreshCookie(req);
-    if (!refreshToken) throw new UnauthorizedException('Session expired. Please sign in again.');
+    if (!refreshToken) {
+      // Names only, never values: tells "the browser sent no cookie" apart from "a bad token".
+      this.logger.warn({
+        message: 'Refresh without the refresh cookie',
+        origin: req.headers.origin ?? '(none)',
+        cookieNames: Object.keys(req.cookies ?? {}).slice(0, 20),
+      });
+      throw new UnauthorizedException('Session expired. Please sign in again.');
+    }
     try {
       return this.respondWithSession(res, await this.auth.refresh(refreshToken));
     } catch (error) {
+      this.logger.warn({ message: 'Refresh cookie present but refused (expired, reused, revoked or user blocked)', origin: req.headers.origin ?? '(none)' });
       clearRefreshCookie(res, this.config.auth.refreshCookie);
       throw error;
     }

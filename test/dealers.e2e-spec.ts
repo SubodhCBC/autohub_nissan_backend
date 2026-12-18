@@ -888,6 +888,29 @@ describe('Dealers onboarding, Nissan approval & purchase stop (e2e)', () => {
       );
     }
 
+    // SUSPENDED and RESTRICTED tabs narrow the APPROVED tab, which keeps both.
+    const approvedId = await t.createDealer('APPROVED');
+    const restrictedId = await t.createDealer('APPROVED');
+    await as(nnz)(t.http().post(`/api/v1/dealers/${restrictedId}/stop-purchasing`))
+      .send({ reason: 'Overdue invoice' })
+      .expect(200);
+    const tabs = { approvedId, restrictedId, suspendedId, rejectedId };
+    const expected: Record<string, (keyof typeof tabs)[]> = {
+      APPROVED: ['approvedId', 'restrictedId', 'suspendedId'],
+      RESTRICTED: ['restrictedId'],
+      SUSPENDED: ['suspendedId'],
+    };
+    for (const [tab, members] of Object.entries(expected)) {
+      for (const [name, id] of Object.entries(tabs)) {
+        expect([tab, name, await listed(staff, id, { tab, page: 1 })]).toEqual([
+          tab,
+          name,
+          members.includes(name as keyof typeof tabs),
+        ]);
+      }
+    }
+    await as(staff)(t.http().get('/api/v1/dealers')).query({ tab: 'LOCKED' }).expect(400);
+
     expect(await listed(nfs, pendingId, { approval: 'awaiting-me' })).toBe(
       true,
     );

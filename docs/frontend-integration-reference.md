@@ -451,6 +451,18 @@ The batch folder from the shared drive (`vehicles_<batch>.csv`, `photos_<batch>.
 
 Only the importing admin's own uploads count as photos. A loaded vehicle is a `DRAFT`; flagged ones (photo_count mismatch, gaps in numbering, small or portrait photos) have their reasons in the batch's `FLAGGED` issues.
 
+**Imported fields on the vehicle (added 18 Dec 2026).** `GET /vehicles` and `GET /vehicles/:id` now return the NFS Japan fields the import stores. Vehicles entered by hand have `null` in all of them.
+
+| Field | Who gets it | Meaning |
+| --- | --- | --- |
+| `bodyType` | Everyone, dealers included | `Hatchback`, `Sedan`, `SUV`, `Wagon`, `MPV`, `Van`, `Ute` or `Kei` (the "Hatchback" in the vehicle page subtitle). |
+| `yardLocation`, `nfsReference` | Everyone except dealers (AutoHub staff, auditors, Heiwa Auto) | The yard or bay in Japan, and NFS Japan's own reference. |
+| `importFlag`, `importBatchId` | AutoHub admins and auditors only, like `memo` (the key is absent for everyone else) | Why the import wants the vehicle checked (`null` when it does not), and the batch that last loaded it (`GET /vehicle-imports/:id`). |
+
+**Setting `bodyType` by hand.** `POST /vehicles`, `POST /vehicles/batch` rows and `PATCH /vehicles/:id` take an optional `bodyType` from the same list (any case, returned as listed, e.g. `"suv"` → `"SUV"`); anything else is a 400 "Body type must be one of: …". Left out or an empty string means not given, and a batch update keeps the stored value. On `PATCH`, `null` or `""` clears it. The change is audited with the other vehicle fields.
+
+There is no route to clear `importFlag`; a later import of the same chassis replaces it.
+
 
 ## 10. Nissan Dealer Management: NFS and NNZ (built 16 Dec 2026)
 

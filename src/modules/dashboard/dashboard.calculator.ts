@@ -85,6 +85,18 @@ export interface TopDealerStat {
   readonly purchaseValueNZD: number;
 }
 
+/**
+ * Dealer users (role DEALER, signed in at least once) at an approved or suspended dealership, each
+ * in one bucket, checked in this order: suspended (the user or the dealership), restricted (the
+ * dealership's purchases stopped, or the user's own restriction), active.
+ */
+export interface DashboardMembers {
+  readonly total: number;
+  readonly active: number;
+  readonly restricted: number;
+  readonly suspended: number;
+}
+
 export interface DashboardSummaryResponse {
   readonly generatedAt: string;
   readonly period: {
@@ -126,6 +138,8 @@ export interface DashboardSummaryResponse {
     /** Vehicles with no photo. */
     readonly missingImagesCount: number;
   };
+  /** Dealer users by Buy Now access, right now (not the period). */
+  readonly members: DashboardMembers;
   readonly monthlySeries: readonly {
     readonly key: string;
     readonly label: string;
@@ -276,7 +290,7 @@ export function computeDashboardSummary(
   query: DashboardQuery,
   now: Date = new Date(),
   pricing?: PricingConfig,
-): DashboardSummaryResponse {
+): Omit<DashboardSummaryResponse, 'members'> {
   const nowMs = now.getTime();
   const win = resolveWindow(query, now);
   const cur = sliceWindow(dataset, win.fromMs, win.toMs);

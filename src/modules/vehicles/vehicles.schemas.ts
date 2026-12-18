@@ -3,6 +3,7 @@ import { csvListParam, pageQuerySchema, sortDirSchema } from '../../common/http/
 import { VehicleStatus } from '../../generated/prisma/enums.js';
 import { compactChassisKey, MAX_VEHICLE_IMAGES, MAX_ZIPS_PER_UPLOAD_BATCH } from './chassis-key.js';
 import {
+  BODY_TYPES,
   FUEL_TYPES,
   MIN_REG_YEAR,
   NPS_HISTORY,
@@ -207,6 +208,8 @@ const vehicleFieldsObject = z.strictObject({
   driveType: optional(matchOption(DRIVE_TYPES, 'Drive type')),
   engineCc: z.number().int().min(0).max(20_000).optional(),
   fuelEconomy: optional(text(64)),
+  /** Hatchback, Sedan, SUV, Wagon, MPV, Van, Ute or Kei (any case). */
+  bodyType: optional(matchOption(BODY_TYPES, 'Body type')),
   /** Required unless `auctionCondition` is given, whose first part sets it. */
   auctionGrade: optional(auctionGradeSchema),
   interiorGrade: optional(matchOption(LETTER_GRADES, 'Interior grade')),
@@ -331,6 +334,7 @@ export const updateVehicleSchema = z
     driveType: clearable(matchOption(DRIVE_TYPES, 'Drive type')),
     engineCc: z.number().int().min(0).max(20_000).nullable().optional(),
     fuelEconomy: clearable(text(64)),
+    bodyType: clearable(matchOption(BODY_TYPES, 'Body type')),
     auctionGrade: auctionGradeSchema.optional(),
     interiorGrade: clearable(matchOption(LETTER_GRADES, 'Interior grade')),
     exteriorGrade: clearable(matchOption(LETTER_GRADES, 'Exterior grade')),

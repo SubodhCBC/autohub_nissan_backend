@@ -28,11 +28,18 @@ export const registerDealerSchema = z.strictObject({
 
 export type RegisterDealerInput = z.infer<typeof registerDealerSchema>;
 
-/** The admin list's tabs and the dealer statuses each one holds. */
+/**
+ * The admin list's tabs and the dealer statuses each one holds. `APPROVED` keeps suspended and
+ * restricted dealers too; `SUSPENDED` and `RESTRICTED` narrow to them. `RESTRICTED` is approved
+ * dealers whose purchases Nissan has stopped (the list adds that condition). Their counts are
+ * `byStatus.SUSPENDED` and `restricted` in GET /dealers/counts, not in `byTab`, which the frontend sums.
+ */
 export const DEALER_TABS = {
   PENDING: ['PENDING_APPROVAL'],
   RETURNED: ['RETURNED_FOR_INFO'],
   APPROVED: ['APPROVED', 'SUSPENDED'],
+  RESTRICTED: ['APPROVED'],
+  SUSPENDED: ['SUSPENDED'],
   REJECTED: ['REJECTED'],
 } as const satisfies Record<string, readonly DealerStatus[]>;
 export type DealerTab = keyof typeof DEALER_TABS;

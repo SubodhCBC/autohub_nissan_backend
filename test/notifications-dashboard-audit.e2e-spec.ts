@@ -146,6 +146,45 @@ describe('Notifications, Admin Dashboard & Audit CSV Export (e2e)', () => {
     expect(summary.body.attentionTotal).toBeGreaterThanOrEqual(summary.body.attentionQueue.length);
     expect(summary.body.monthlySeries.at(-1)).toMatchObject({ from: expect.any(String), to: expect.any(String) });
 
+    // Members: dealer users by Buy Now access, one bucket each. Counted as the change from a baseline.
+    const members = async () =>
+      (await t.http().get('/api/v1/dashboard/summary').set('Authorization', `Bearer ${auditor.accessToken}`).expect(200))
+        .body.members as { total: number; active: number; restricted: number; suspended: number };
+    const before = await members();
+    expect(before.total).toBe(before.active + before.restricted + before.suspended);
+    const open = await t.createDealer('APPROVED');
+    const stopped = await t.createDealer('APPROVED');
+    await t.owner.query(
+      `UPDATE dealers SET purchasing_stopped_at = now(), purchasing_stopped_by_name = 'Test Nissan' WHERE id = $1`,
+      [stopped],
+    );
+    const suspendedDealer = await t.createDealer('SUSPENDED');
+    const pendingDealer = await t.createDealer('PENDING_APPROVAL');
+    const setStatus = (id: string, status: string) =>
+      t.owner.query(`UPDATE users SET status = $2 WHERE id = $1`, [id, status]);
+
+    await t.createUser('DEALER', open); // active
+    const ownRestriction = await t.createUser('DEALER', open); // restricted: their own
+    await t.owner.query(
+      `INSERT INTO dealer_user_restrictions (id, dealer_id, email, user_name, reason, restricted_by_role, restricted_by_name)
+       VALUES (gen_random_uuid(), $1, $2, 'Test', 'Overdue invoice', 'NISSAN_NZ', 'Test Nissan')`,
+      [open, ownRestriction.email],
+    );
+    await t.createUser('DEALER', stopped); // restricted: the dealership
+    await setStatus((await t.createUser('DEALER', stopped)).id, 'SUSPENDED'); // suspended wins over restricted
+    await t.createUser('DEALER', suspendedDealer); // suspended: the dealership
+    await setStatus((await t.createUser('DEALER', open)).id, 'PENDING_ACTIVATION'); // left out
+    await t.createUser('DEALER', pendingDealer); // left out
+    await t.createUser('AUTOHUB_ADMIN'); // left out
+
+    const after = await members();
+    expect({
+      total: after.total - before.total,
+      active: after.active - before.active,
+      restricted: after.restricted - before.restricted,
+      suspended: after.suspended - before.suspended,
+    }).toEqual({ total: 5, active: 1, restricted: 2, suspended: 2 });
+
     // CUSTOM: NZ calendar days, given in either order.
     const custom = await t
       .http()

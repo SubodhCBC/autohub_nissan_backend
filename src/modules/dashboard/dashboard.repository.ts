@@ -1,10 +1,39 @@
 import { Injectable } from '@nestjs/common';
 import type { Tx } from '../../database/database.service.js';
 import type { LandedPriceBreakdown } from '../pricing/pricing.types.js';
-import type { DashboardDataset } from './dashboard.calculator.js';
+import type { DashboardDataset, DashboardMembers } from './dashboard.calculator.js';
 
 @Injectable()
 export class DashboardRepository {
+  /**
+   * Dealer users by Buy Now access, counted in the database (see `DashboardMembers` for the
+   * rules). Pending-activation users, and dealerships not yet (or never) approved, are left out.
+   */
+  async memberCounts(tx: Tx): Promise<DashboardMembers> {
+    const [row] = await tx.$queryRaw<{ active: number; restricted: number; suspended: number }[]>`
+      SELECT count(*) FILTER (WHERE x.bucket = 'active')::int     AS "active",
+             count(*) FILTER (WHERE x.bucket = 'restricted')::int AS "restricted",
+             count(*) FILTER (WHERE x.bucket = 'suspended')::int  AS "suspended"
+        FROM (
+          SELECT CASE
+                   WHEN u."status" = 'SUSPENDED' OR d."status" = 'SUSPENDED' THEN 'suspended'
+                   WHEN d."purchasing_stopped_at" IS NOT NULL
+                     OR EXISTS (SELECT 1 FROM "dealer_user_restrictions" r
+                                 WHERE r."dealer_id" = u."dealer_id" AND r."email" = u."email") THEN 'restricted'
+                   ELSE 'active'
+                 END AS bucket
+            FROM "users" u
+            JOIN "dealers" d ON d."id" = u."dealer_id"
+           WHERE u."role" = 'DEALER'
+             AND u."status" IN ('ACTIVE', 'SUSPENDED')
+             AND d."status" IN ('APPROVED', 'SUSPENDED')
+        ) x`;
+    const active = row?.active ?? 0;
+    const restricted = row?.restricted ?? 0;
+    const suspended = row?.suspended ?? 0;
+    return { total: active + restricted + suspended, active, restricted, suspended };
+  }
+
   async loadDataset(tx: Tx): Promise<DashboardDataset> {
     // Sequential on purpose: one transaction is one connection, so parallel queries only queue up.
     const purchases = await tx.purchase.findMany({

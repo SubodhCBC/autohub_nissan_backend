@@ -65,6 +65,7 @@ function dealerWhere(query: Partial<ListDealersQuery>, nissanRole?: NissanRole):
   const statusFilters: Prisma.DealerWhereInput[] = [
     ...(status ? [{ status }] : []),
     ...(tab ? [{ status: { in: [...DEALER_TABS[tab]] } }] : []),
+    ...(tab === 'RESTRICTED' ? [{ purchasingStoppedAt: { not: null } }] : []),
     ...(section ? [{ status: { in: [...DEALER_SECTIONS[section]] } }] : []),
     ...(approval === 'awaiting-me' && nissanRole
       ? [{ status: 'PENDING_APPROVAL' as const, [ownStamp(nissanRole)]: null }]

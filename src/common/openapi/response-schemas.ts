@@ -193,7 +193,8 @@ const vehicleDocument = z.object({
 
 /**
  * Dealers get the base fields; AutoHub admins, auditors and Heiwa Auto also get the internal
- * pricing fields (marked optional here); only AutoHub staff get `memo`.
+ * pricing and NFS Japan fields (marked optional here); only AutoHub staff get `memo`, `importFlag`
+ * and `importBatchId`.
  */
 export const vehicleResponseSchema = schemaMatches<VehicleResponse>()(
   z
@@ -213,6 +214,7 @@ export const vehicleResponseSchema = schemaMatches<VehicleResponse>()(
       driveType: z.string().nullable(),
       engineCc: z.number().int().nullable(),
       fuelEconomy: z.string().nullable(),
+      bodyType: z.string().nullable(),
       auctionGrade: z.string().nullable(),
       interiorGrade: z.string().nullable(),
       exteriorGrade: z.string().nullable(),
@@ -251,6 +253,8 @@ export const vehicleResponseSchema = schemaMatches<VehicleResponse>()(
     .extend({
       carCostJPY: z.number().int().optional(),
       stockReference: z.string().nullable().optional(),
+      yardLocation: z.string().nullable().optional(),
+      nfsReference: z.string().nullable().optional(),
       priceBreakdown: landedPrice.optional(),
       withdrawal: z
         .object({
@@ -263,6 +267,8 @@ export const vehicleResponseSchema = schemaMatches<VehicleResponse>()(
         .optional(),
       soldToDealerId: uuid.nullable().optional(),
       memo: z.string().nullable().optional(),
+      importFlag: z.string().nullable().optional(),
+      importBatchId: uuid.nullable().optional(),
     }),
 );
 
@@ -1094,6 +1100,16 @@ export const dashboardSummaryResponseSchema =
         returnedDealers: z.number().int(),
         approvedDealersTotal: z.number().int(),
         missingImagesCount: z.number().int(),
+      }),
+      /**
+       * Dealer users by Buy Now access, right now (not the period); total = active + restricted +
+       * suspended. Pending-activation users and dealerships not approved or suspended are left out.
+       */
+      members: z.object({
+        total: z.number().int(),
+        active: z.number().int(),
+        restricted: z.number().int(),
+        suspended: z.number().int(),
       }),
       monthlySeries: z.array(
         z.object({
