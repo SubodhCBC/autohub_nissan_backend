@@ -71,6 +71,10 @@ export const AuditAction = {
   VehiclePhotoUploadBatchCompleted: 'vehicles.photo_upload_batch_completed',
   VehicleImported: 'vehicles.imported',
   VehicleImportBatchFinished: 'vehicles.import_batch_finished',
+  /** A vehicle list (/admin/upload) was matched, translated and checked; nothing saved. */
+  VehicleListExtracted: 'vehicles.import_extracted',
+  /** A vehicle list's verified rows were saved as one import batch. */
+  VehicleListCommitted: 'vehicles.import_committed',
   VehiclePhotoQueueRemoved: 'vehicles.photo_queue_removed',
   BuyNowPurchased: 'purchases.buy_now',
   PurchaseEmailsQueued: 'purchases.confirmation_emails_queued',

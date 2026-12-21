@@ -68,6 +68,11 @@ export class AppConfig {
     readonly acsEndpoint: string | undefined;
   };
 
+  /** Translation for the vehicle list import; `groq` carries its key and model. */
+  readonly ai:
+    | { readonly provider: 'none' }
+    | { readonly provider: 'groq'; readonly apiKey: string; readonly model: string };
+
   private constructor(env: Env) {
     this.isProduction = env.NODE_ENV === 'production';
     this.logLevel = env.LOG_LEVEL;
@@ -114,6 +119,11 @@ export class AppConfig {
     this.azure = { managedIdentityClientId: env.AZURE_CLIENT_ID };
 
     this.mail = { transport: env.MAIL_TRANSPORT, from: env.MAIL_FROM, acsEndpoint: env.ACS_ENDPOINT };
+
+    this.ai =
+      env.AI_PROVIDER === 'groq' && env.GROQ_API_KEY
+        ? { provider: 'groq', apiKey: env.GROQ_API_KEY, model: env.GROQ_MODEL }
+        : { provider: 'none' };
 
     Object.freeze(this);
   }

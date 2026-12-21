@@ -18,7 +18,7 @@ export interface PurchaseEmailInput {
     readonly color: string;
     readonly odometerKm: number;
     readonly location: string;
-    readonly japanLocation: string;
+    readonly japanLocation: string | null;
     readonly modelCode: string | null;
     readonly firstRegistration: string | null;
     readonly auctionGrade: string | null;

@@ -54,7 +54,7 @@ export interface PurchaseVehicleSummary {
   readonly auctionCondition: string | null;
   readonly remarks: string | null;
   readonly location: string;
-  readonly japanLocation: string;
+  readonly japanLocation: string | null;
   readonly conditionReportUrl: string | null;
   readonly knownDefects: readonly string[];
   readonly images: readonly { readonly id: string; readonly url: string | null; readonly status: FileStatus | null }[];

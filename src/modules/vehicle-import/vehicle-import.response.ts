@@ -2,6 +2,7 @@ import type {
   VehicleImportBatchStatus,
   VehicleImportIssueOutcome,
   VehicleImportIssueScope,
+  VehicleImportSource,
 } from '../../generated/prisma/enums.js';
 import type { NfsVehicleCsvColumn } from './nfs-vehicle-csv.js';
 import type { BatchCounts } from './vehicle-import.repository.js';
@@ -10,6 +11,10 @@ import type { ImportedVehicleSummary } from './vehicle-import.service.js';
 export interface ImportBatchResponse {
   readonly id: string;
   readonly batchName: string;
+  /** NFS_FOLDER: a batch folder. CSV_UPLOAD: a vehicle list from /admin/upload. */
+  readonly source: VehicleImportSource;
+  /** The uploaded file's name (CSV_UPLOAD only). */
+  readonly fileName: string | null;
   readonly status: VehicleImportBatchStatus;
   readonly counts: BatchCounts;
   readonly startedAt: Date;
@@ -65,6 +70,8 @@ export interface CheckVehicleFileResponse {
 type BatchRow = {
   readonly id: string;
   readonly batchName: string;
+  readonly source: VehicleImportSource;
+  readonly fileName: string | null;
   readonly status: VehicleImportBatchStatus;
   readonly startedAt: Date;
   readonly completedAt: Date | null;
@@ -75,6 +82,8 @@ export function toImportBatchResponse(row: BatchRow): ImportBatchResponse {
   return {
     id: row.id,
     batchName: row.batchName,
+    source: row.source,
+    fileName: row.fileName,
     status: row.status,
     counts: {
       vehicleRows: row.vehicleRows,

@@ -70,7 +70,7 @@ export interface DealerVehicleResponse {
   readonly inspectionDate: Date | null;
   readonly conditionReportUrl: string | null;
   readonly location: string;
-  readonly japanLocation: string;
+  readonly japanLocation: string | null;
   readonly knownDefects: readonly string[];
   readonly images: readonly VehicleImageResponse[];
   readonly supportingDocuments: readonly VehicleDocumentResponse[];

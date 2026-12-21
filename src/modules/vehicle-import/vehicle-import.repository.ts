@@ -290,6 +290,8 @@ export class VehicleImportRepository {
 const BATCH_SELECT = {
   id: true,
   batchName: true,
+  source: true,
+  fileName: true,
   status: true,
   vehicleRows: true,
   vehiclesCreated: true,

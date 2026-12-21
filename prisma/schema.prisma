@@ -361,7 +361,9 @@ model Vehicle {
   inspectionDate     DateTime?     @map("inspection_date") @db.Date
   conditionReportUrl String?       @map("condition_report_url") @db.VarChar(500)
   location           String        @db.VarChar(200)
-  japanLocation      String        @map("japan_location") @db.VarChar(100)
+  /// Storage yard in Japan (a Settings location charge). NULL until the admin sets it; the
+  /// location charge is then 0.
+  japanLocation      String?       @map("japan_location") @db.VarChar(100)
   knownDefects       String[]      @default([]) @map("known_defects")
   carCostJPY         Int           @map("car_cost_jpy")
   stockReference     String?       @map("stock_reference") @db.VarChar(64)
@@ -523,11 +525,23 @@ enum VehicleImportIssueOutcome {
   FLAGGED
 }
 
-/// One batch folder (e.g. 2026-12-16_B01) from the shared drive's Incoming folder. Admin-only (RLS).
+enum VehicleImportSource {
+  /// An NFS Japan batch folder (vehicles_<batch>.csv and the photo zip files).
+  NFS_FOLDER
+  /// A vehicle list (.csv / .tsv) from /admin/upload, matched and translated by the server.
+  CSV_UPLOAD
+}
+
+/// One import run. NFS_FOLDER: one batch folder (e.g. 2026-12-16_B01) from the shared drive's
+/// Incoming folder. CSV_UPLOAD: one committed vehicle list. Admin-only (RLS).
 model VehicleImportBatch {
   id               String                   @id @default(uuid(7)) @db.Uuid
   /// Folder name: upload date, underscore, B + two-digit number; one row per folder ever processed.
+  /// NFS_FOLDER: the folder name. CSV_UPLOAD: csv_<yyyymmdd>_<hhmmss>_<4 hex>, made by the server.
   batchName        String                   @unique @map("batch_name") @db.VarChar(32)
+  source           VehicleImportSource      @default(NFS_FOLDER)
+  /// The uploaded file's name (CSV_UPLOAD only).
+  fileName         String?                  @map("file_name") @db.VarChar(255)
   status           VehicleImportBatchStatus @default(PROCESSING)
   /// Vehicle rows in the CSV (0 when the file could not be read).
   vehicleRows      Int                      @default(0) @map("vehicle_rows")
@@ -579,6 +593,34 @@ model VehicleImportIssue {
   @@index([batchId, sortOrder])
   @@index([vehicleId])
   @@map("vehicle_import_issues")
+}
+
+/// Japanese → English translations of vehicle list cells, by field and source text, so the same
+/// model name or remark is sent to the translation service only once. Admin-only (RLS); rows are
+/// never updated, and can be deleted by hand (SQL) to force a fresh translation.
+model VehicleImportTranslation {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  /// The vehicle field the text belongs to (e.g. model, remarks).
+  field          String   @db.VarChar(32)
+  sourceText     String   @map("source_text") @db.VarChar(500)
+  translatedText String   @map("translated_text") @db.VarChar(1000)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([field, sourceText])
+  @@map("vehicle_import_translations")
+}
+
+/// Extra column headers for the vehicle list import, on top of the built-in ones. Added by SQL
+/// so the list grows without a release. Admin-only reads (RLS); the app never writes it.
+model VehicleImportColumnSynonym {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  /// The vehicle field the header fills (e.g. vinChassis).
+  field     String   @db.VarChar(32)
+  /// The header, normalised: NFKC, lower case, bracketed units, spaces and punctuation removed.
+  synonym   String   @unique @db.VarChar(120)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("vehicle_import_column_synonyms")
 }
 
 model VehicleCharge {

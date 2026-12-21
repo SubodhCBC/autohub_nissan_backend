@@ -9,6 +9,23 @@ export interface ErrorResponseBody {
   error: string;
   message: string | string[];
   requestId: string | null;
+  /** Only from RowErrorsException: the rows that failed and why (e.g. a vehicle list commit). */
+  rows?: readonly RowErrors[];
+}
+
+export interface RowErrors {
+  readonly line: number;
+  readonly errors: readonly { readonly field: string | null; readonly message: string }[];
+}
+
+/** 422 with the standard body plus `rows`: per-row problems the client puts back on its table. */
+export class RowErrorsException extends HttpException {
+  constructor(
+    message: string,
+    readonly rows: readonly RowErrors[],
+  ) {
+    super({ message }, HttpStatus.UNPROCESSABLE_ENTITY);
+  }
 }
 
 /**
@@ -47,7 +64,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
             : exception.message;
 
       if (status >= 500) this.logger.error(`[${requestId}] ${exception.message}`, exception.stack);
-      response.status(status).json(this.body(status, message, requestId));
+      const errorBody = this.body(status, message, requestId);
+      response
+        .status(status)
+        .json(exception instanceof RowErrorsException ? { ...errorBody, rows: exception.rows } : errorBody);
       return;
     }
 

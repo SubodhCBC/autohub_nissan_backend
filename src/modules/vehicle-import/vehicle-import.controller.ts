@@ -18,12 +18,18 @@ import { ApiBearerAuth, ApiConsumes, ApiTags } from '@nestjs/swagger';
 import { ApiCreated, ApiCsv, ApiOk } from '../../common/openapi/api-responses.js';
 import {
   checkVehicleFileResponseSchema,
+  csvCommitResponseSchema,
+  csvExtractResponseSchema,
   importBatchDetailResponseSchema,
   importBatchResponseSchema,
   pageOf,
   runImportResponseSchema,
 } from '../../common/openapi/response-schemas.js';
 import { RequirePermissions } from '../authorization/access.decorators.js';
+import { Idempotent } from '../idempotency/idempotent.decorator.js';
+import { UploadRateLimit } from '../rate-limit/rate-limit.decorators.js';
+import { commitRequestSchema, extractRequestSchema, type CommitRequest, type ExtractRequest } from './csv/csv-import.schemas.js';
+import { CsvImportService } from './csv/csv-import.service.js';
 import { Permission } from '../authorization/permissions.js';
 import {
   MAX_PHOTO_MANIFEST_BYTES,
@@ -49,7 +55,38 @@ import {
 @ApiBearerAuth()
 @Controller('vehicle-imports')
 export class VehicleImportController {
-  constructor(private readonly batches: VehicleImportBatchesService) {}
+  constructor(
+    private readonly batches: VehicleImportBatchesService,
+    private readonly csv: CsvImportService,
+  ) {}
+
+  /**
+   * Vehicle list import (/admin/upload), step 1: the file's headers and rows as the browser read
+   * them. Matches the columns to vehicle fields, translates and normalises the cells, checks every
+   * row and returns it by field. Writes nothing but the translation cache. Limits: 60 columns,
+   * 2,000 rows, 500 characters a cell, 10 MB (413 / 422 with a message).
+   */
+  @Post('extract')
+  @HttpCode(HttpStatus.OK)
+  @UploadRateLimit()
+  @RequirePermissions(Permission.VehiclesBatchImport)
+  @ApiOk(csvExtractResponseSchema)
+  extract(@Body({ schema: extractRequestSchema }) body: ExtractRequest) {
+    return this.csv.extract(body);
+  }
+
+  /**
+   * Vehicle list import, step 2: the rows the admin kept, checked again and saved in one
+   * transaction (new chassis created, unsold ones updated), or nothing: 422 with `rows` naming
+   * each failed line and field. Send an Idempotency-Key; a retry with it returns the first answer.
+   */
+  @Post('commit')
+  @Idempotent()
+  @RequirePermissions(Permission.VehiclesBatchImport)
+  @ApiCreated(csvCommitResponseSchema)
+  commit(@Body({ schema: commitRequestSchema }) body: CommitRequest) {
+    return this.csv.commit(body);
+  }
 
   /** Checks a vehicle file without loading anything: which rows would load, and why others would not. */
   @Post('check')

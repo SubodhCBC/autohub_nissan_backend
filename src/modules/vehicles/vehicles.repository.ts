@@ -63,7 +63,7 @@ const NPS_TEXT_FIELDS = [
 
 export interface CreateVehicleData {
   readonly input: BatchVehicleItemInput & { readonly stockId: string };
-  readonly japanLocation: string;
+  readonly japanLocation: string | null;
   readonly publish: boolean;
   readonly publishedAt?: Date;
   readonly listingExpiresAt?: Date;
@@ -250,7 +250,7 @@ export class VehiclesRepository {
         conditionSummary: input.conditionSummary ?? null,
         inspectionDate: input.inspectionDate ? new Date(`${input.inspectionDate}T00:00:00.000Z`) : null,
         conditionReportUrl: input.conditionReportUrl ?? null,
-        location: input.location ?? `${japanLocation} yard`,
+        location: input.location ?? (japanLocation ? `${japanLocation} yard` : 'Japan'),
         japanLocation,
         knownDefects: [...input.knownDefects],
         carCostJPY: input.carCostJPY,
@@ -286,7 +286,12 @@ export class VehiclesRepository {
     });
   }
 
-  async update(tx: Tx, id: string, input: UpdateVehicleInput, japanLocation?: string): Promise<VehicleWithRelations> {
+  async update(
+    tx: Tx,
+    id: string,
+    input: UpdateVehicleInput,
+    japanLocation?: string | null,
+  ): Promise<VehicleWithRelations> {
     if (input.images !== undefined) {
       await tx.vehicleImage.deleteMany({ where: { vehicleId: id } });
     }

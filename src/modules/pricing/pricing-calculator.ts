@@ -52,7 +52,9 @@ export function lookupAgentFeeJPY(carCostJPY: number, brackets: readonly AgentFe
   return fee;
 }
 
-export function lookupLocationChargeJPY(japanLocation: string, config: PricingConfig): number {
+/** The Settings charge for a Japan location; 0 when the location is not set or not configured. */
+export function lookupLocationChargeJPY(japanLocation: string | null, config: PricingConfig): number {
+  if (japanLocation === null) return 0;
   const needle = japanLocation.trim().toLowerCase();
   const match = config.locationCharges.find((item) => item.location.trim().toLowerCase() === needle);
   return match ? match.chargeJPY : 0;
@@ -70,7 +72,7 @@ export function lookupLocationChargeJPY(japanLocation: string, config: PricingCo
  */
 export function calculateLandedPrice(
   carCostJPY: number,
-  japanLocation: string,
+  japanLocation: string | null,
   config: PricingConfig = DEFAULT_PRICING_CONFIG,
   calculatedAt: Date = new Date(),
 ): LandedPriceBreakdown {

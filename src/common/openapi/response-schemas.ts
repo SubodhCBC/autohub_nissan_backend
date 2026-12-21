@@ -18,8 +18,11 @@ import {
   VehicleImportBatchStatus,
   VehicleImportIssueOutcome,
   VehicleImportIssueScope,
+  VehicleImportSource,
   VehicleStatus,
 } from '../../generated/prisma/enums.js';
+import type { CommitResponse, ExtractResponse } from '../../modules/vehicle-import/csv/csv-import.response.js';
+import { IMPORT_FIELD_KEYS } from '../../modules/vehicle-import/csv/import-fields.js';
 import type {
   DealerListItemResponse,
   DealerResponse,
@@ -112,6 +115,15 @@ export const errorResponseSchema = schemaMatches<ErrorResponseBody>()(
     error: z.string(),
     message: z.union([z.string(), z.array(z.string())]),
     requestId: z.string().nullable(),
+    /** 422 from a vehicle list commit: the rows that failed and why. */
+    rows: z
+      .array(
+        z.object({
+          line: z.number().int(),
+          errors: z.array(z.object({ field: z.string().nullable(), message: z.string() })),
+        }),
+      )
+      .optional(),
   }),
 );
 
@@ -130,7 +142,7 @@ const landedPrice = schemaMatches<LandedPriceBreakdown>()(
   z.object({
     carCostJPY: z.number(),
     agentFeeJPY: z.number(),
-    japanLocation: z.string(),
+    japanLocation: z.string().nullable(),
     locationChargeJPY: z.number(),
     fobJPY: z.number(),
     jpyPerNzd: z.number(),
@@ -233,7 +245,7 @@ export const vehicleResponseSchema = schemaMatches<VehicleResponse>()(
       inspectionDate: dateTime.nullable(),
       conditionReportUrl: z.string().nullable(),
       location: z.string(),
-      japanLocation: z.string(),
+      japanLocation: z.string().nullable(),
       knownDefects: z.array(z.string()),
       images: z.array(vehicleImage),
       supportingDocuments: z.array(vehicleDocument),
@@ -386,7 +398,7 @@ export const purchaseResponseSchema = schemaMatches<PurchaseResponse>()(
       auctionCondition: z.string().nullable(),
       remarks: z.string().nullable(),
       location: z.string(),
-      japanLocation: z.string(),
+      japanLocation: z.string().nullable(),
       conditionReportUrl: z.string().nullable(),
       knownDefects: z.array(z.string()),
       images: z.array(
@@ -1177,6 +1189,9 @@ export const dashboardSummaryResponseSchema =
 const importBatchShape = {
   id: uuid,
   batchName: z.string(),
+  /** NFS_FOLDER: a batch folder. CSV_UPLOAD: a vehicle list from /admin/upload (see fileName). */
+  source: z.enum(VehicleImportSource),
+  fileName: z.string().nullable(),
   status: z.enum(VehicleImportBatchStatus),
   counts: z.object({
     vehicleRows: z.number().int(),
@@ -1268,3 +1283,69 @@ export const checkVehicleFileResponseSchema =
       ),
     }),
   );
+
+// --- vehicle list import (/admin/upload) ----------------------------------------------
+
+const importField = z.enum(IMPORT_FIELD_KEYS);
+const fieldProblem = z.object({ field: importField.nullable(), message: z.string() });
+
+export const csvExtractResponseSchema = schemaMatches<ExtractResponse>()(
+  z.object({
+    columns: z.array(
+      z.object({
+        index: z.number().int(),
+        header: z.string(),
+        headerEn: z.string().nullable(),
+        field: importField.nullable(),
+        confidence: z.number(),
+      }),
+    ),
+    rows: z.array(
+      z.object({
+        line: z.number().int(),
+        mode: z.enum(['CREATE', 'UPDATE']),
+        existingVehicleId: uuid.nullable(),
+        /** Every field, as text, or null when empty. */
+        values: z.object(Object.fromEntries(IMPORT_FIELD_KEYS.map((k) => [k, z.string().nullable()])) as Record<
+          (typeof IMPORT_FIELD_KEYS)[number],
+          z.ZodNullable<z.ZodString>
+        >),
+        original: z.partialRecord(importField, z.string()),
+        translated: z.array(importField),
+        errors: z.array(fieldProblem),
+        warnings: z.array(fieldProblem),
+      }),
+    ),
+    stats: z.object({
+      rowCount: z.number().int(),
+      validCount: z.number().int(),
+      issueCount: z.number().int(),
+      newCount: z.number().int(),
+      updateCount: z.number().int(),
+      translatedCells: z.number().int(),
+      missing: z.array(z.object({ field: importField, count: z.number().int() })),
+      unmatchedColumns: z.array(z.string()),
+      duplicateChassis: z.array(z.string()),
+    }),
+  }),
+);
+
+export const csvCommitResponseSchema = schemaMatches<CommitResponse>()(
+  z.object({
+    importBatchId: uuid,
+    publish: z.boolean(),
+    createdCount: z.number().int(),
+    updatedCount: z.number().int(),
+    totalNZD: money,
+    vehicles: z.array(
+      z.object({
+        line: z.number().int(),
+        vehicleId: uuid,
+        stockId: z.string(),
+        action: z.enum(['CREATED', 'UPDATED']),
+        title: z.string(),
+        totalBuyPriceNZD: money,
+      }),
+    ),
+  }),
+);

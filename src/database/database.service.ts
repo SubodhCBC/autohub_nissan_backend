@@ -57,8 +57,11 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     await this.client.$disconnect();
   }
 
-  /** Runs `work` as `autohub_app` with the authenticated caller's RLS scope. */
-  asCurrentUser<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+  /**
+   * Runs `work` as `autohub_app` with the authenticated caller's RLS scope. `timeoutMs` raises the
+   * default 15 s limit for a known large write (e.g. a 2,000-row vehicle list commit).
+   */
+  asCurrentUser<T>(work: (tx: Tx) => Promise<T>, options?: { readonly timeoutMs?: number }): Promise<T> {
     const principal = RequestContext.principal();
     if (!principal) {
       throw new Error('DatabaseService.asCurrentUser called without an authenticated principal');
@@ -67,6 +70,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       'autohub_app',
       { role: principal.role, userId: principal.userId, dealerId: principal.dealerId },
       work,
+      options?.timeoutMs,
     );
   }
 
@@ -85,7 +89,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     return this.client;
   }
 
-  private inScope<T>(dbRole: DbRole, scope: RlsScope, work: (tx: Tx) => Promise<T>): Promise<T> {
+  private inScope<T>(dbRole: DbRole, scope: RlsScope, work: (tx: Tx) => Promise<T>, timeoutMs = 15_000): Promise<T> {
     return this.client.$transaction(
       async (tx) => {
         if (dbRole === 'autohub_app') {
@@ -99,7 +103,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
                  set_config('app.dealer_id', ${scope.dealerId ?? ''}, true)`;
         return work(tx);
       },
-      { maxWait: 5_000, timeout: 15_000 },
+      { maxWait: 5_000, timeout: timeoutMs },
     );
   }
 

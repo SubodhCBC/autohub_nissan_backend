@@ -182,6 +182,8 @@ describe('Database security baseline (e2e)', () => {
       'vehicle_photo_upload_log_items',
       'vehicle_import_batches',
       'vehicle_import_issues',
+      'vehicle_import_translations',
+      'vehicle_import_column_synonyms',
       'idempotency_keys',
       'stored_file_releases',
       'file_upload_intents',
@@ -713,6 +715,57 @@ describe('Database security baseline (e2e)', () => {
     ).rejects.toThrow(/result_chk/);
   });
 
+  it('keeps the vehicle list import tables admin-only: translations add-only, synonyms read-only', async () => {
+    const admin = { role: 'AUTOHUB_ADMIN', userId: adminStaff };
+    const dealer = { role: 'DEALER', userId: userA, dealerId: dealerA };
+    const text = `テスト-${randomUUID()}`;
+    // Each asApp call is rolled back: the admin's insert only proves it is allowed.
+    await asApp(admin, `INSERT INTO vehicle_import_translations (id, field, source_text, translated_text) VALUES ($1, 'remarks', $2, 'Test')`, [
+      randomUUID(),
+      text,
+    ]);
+    await owner.query(`INSERT INTO vehicle_import_translations (id, field, source_text, translated_text) VALUES ($1, 'remarks', $2, 'Test')`, [
+      randomUUID(),
+      text,
+    ]);
+    expect((await asApp(admin, 'SELECT 1 FROM vehicle_import_translations WHERE source_text = $1', [text])).rowCount).toBe(1);
+    for (const ctx of [dealer, { role: 'READONLY_AUDITOR', userId: adminStaff }]) {
+      expect((await asApp(ctx, 'SELECT 1 FROM vehicle_import_translations WHERE source_text = $1', [text])).rowCount).toBe(0);
+    }
+    await expect(
+      asApp(dealer, `INSERT INTO vehicle_import_translations (id, field, source_text, translated_text) VALUES ($1, 'remarks', 'x', 'y')`, [randomUUID()]),
+    ).rejects.toThrow(/row-level security/);
+    await expect(asApp(admin, `UPDATE vehicle_import_translations SET translated_text = 'x' WHERE source_text = $1`, [text])).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(asApp(admin, `DELETE FROM vehicle_import_translations WHERE source_text = $1`, [text])).rejects.toThrow(/permission denied/);
+    // The table refuses a field outside the translatable ones.
+    await expect(
+      owner.query(`INSERT INTO vehicle_import_translations (id, field, source_text, translated_text) VALUES ($1, 'vinChassis', 'x', 'y')`, [randomUUID()]),
+    ).rejects.toThrow(/field_chk/);
+
+    const synonym = `kanri${randomUUID().slice(0, 8)}`;
+    await owner.query(`INSERT INTO vehicle_import_column_synonyms (id, field, synonym) VALUES ($1, 'lotNo', $2)`, [randomUUID(), synonym]);
+    expect((await asApp(admin, 'SELECT 1 FROM vehicle_import_column_synonyms WHERE synonym = $1', [synonym])).rowCount).toBe(1);
+    expect((await asApp(dealer, 'SELECT 1 FROM vehicle_import_column_synonyms WHERE synonym = $1', [synonym])).rowCount).toBe(0);
+    await expect(
+      asApp(admin, `INSERT INTO vehicle_import_column_synonyms (id, field, synonym) VALUES ($1, 'lotNo', 'other')`, [randomUUID()]),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      owner.query(`INSERT INTO vehicle_import_column_synonyms (id, field, synonym) VALUES ($1, 'lotNo', 'Has Space')`, [randomUUID()]),
+    ).rejects.toThrow(/synonym_chk/);
+    await owner.query(`DELETE FROM vehicle_import_column_synonyms WHERE synonym = $1`, [synonym]);
+    await owner.query(`DELETE FROM vehicle_import_translations WHERE source_text = $1`, [text]);
+
+    // A vehicle list batch has a server-made name and its file name; a folder batch has neither.
+    await expect(
+      owner.query(`INSERT INTO vehicle_import_batches (id, batch_name, source) VALUES ($1, 'csv_20991231_235959_abcd', 'CSV_UPLOAD')`, [randomUUID()]),
+    ).rejects.toThrow(/source_chk/);
+    await expect(
+      owner.query(`INSERT INTO vehicle_import_batches (id, batch_name, file_name) VALUES ($1, '2099-12-31_B01', 'x.csv')`, [randomUUID()]),
+    ).rejects.toThrow(/source_chk/);
+  });
+
   it('keeps NFS shared-drive imports admin-only, with append-only issues', async () => {
     const batchId = randomUUID();
     // Batch names are unique; clear one a failed earlier run may have left behind.
@@ -760,7 +813,7 @@ describe('Database security baseline (e2e)', () => {
     // The table itself refuses a folder name outside the specification and a finished batch with no end time.
     await expect(
       owner.query(`INSERT INTO vehicle_import_batches (id, batch_name) VALUES ($1, 'incoming-batch')`, [randomUUID()]),
-    ).rejects.toThrow(/batch_name_chk/);
+    ).rejects.toThrow(/source_chk/);
     await expect(
       owner.query(`UPDATE vehicle_import_batches SET status = 'COMPLETED' WHERE id = $1`, [batchId]),
     ).rejects.toThrow(/completed_chk/);

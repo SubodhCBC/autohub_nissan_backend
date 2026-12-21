@@ -603,4 +603,35 @@ describe('Vehicles inventory, batch upload & 72h expiry (e2e)', () => {
     expect((await t.owner.query('SELECT 1 FROM stored_files WHERE id = $1', [kept])).rowCount).toBe(1);
     expect((await t.owner.query('SELECT 1 FROM stored_file_releases WHERE stored_file_id = ANY($1::uuid[])', [[dropped, kept]])).rowCount).toBe(0);
   });
+
+  it('saves a vehicle without a Japan location (location charge 0), and sets or clears it later', async () => {
+    const tag = Date.now().toString(36).toUpperCase();
+    const asAdmin = (req: Test) => req.set('Authorization', `Bearer ${admin.accessToken}`);
+    const body = {
+      make: 'Nissan', model: 'Note', grade: 'X', year: 2020, odometerKm: 42000, color: 'White',
+      fuelType: 'Gasoline', auctionCondition: '4 B', vinChassis: `NL-${tag}`, carCostJPY: 380_000,
+    };
+
+    const created = await asAdmin(t.http().post('/api/v1/vehicles')).send(body).expect(201);
+    const id = created.body.id as string;
+    expect(created.body).toMatchObject({ japanLocation: null, location: 'Japan', priceBreakdown: { japanLocation: null, locationChargeJPY: 0 } });
+    const withoutCharge = created.body.totalBuyPriceNZD as number;
+
+    // Setting a location adds its charge; null clears it again; an unknown one is still refused.
+    const set = await asAdmin(t.http().patch(`/api/v1/vehicles/${id}`)).send({ japanLocation: 'yokohama' }).expect(200);
+    expect(set.body).toMatchObject({ japanLocation: 'Yokohama' });
+    expect(set.body.priceBreakdown.locationChargeJPY).toBeGreaterThan(0);
+    expect(set.body.totalBuyPriceNZD).toBeGreaterThan(withoutCharge);
+    const cleared = await asAdmin(t.http().patch(`/api/v1/vehicles/${id}`)).send({ japanLocation: null }).expect(200);
+    expect(cleared.body).toMatchObject({ japanLocation: null, totalBuyPriceNZD: withoutCharge });
+    await asAdmin(t.http().patch(`/api/v1/vehicles/${id}`)).send({ japanLocation: 'Sapporo' }).expect(400);
+
+    // It can be published without one, and the list still prices it.
+    await asAdmin(t.http().post(`/api/v1/vehicles/${id}/publish`)).expect(200);
+    const list = await asAdmin(t.http().get('/api/v1/vehicles')).query({ search: tag }).expect(200);
+    expect(list.body.items).toEqual([expect.objectContaining({ id, japanLocation: null, totalBuyPriceNZD: withoutCharge })]);
+
+    // NULL is the only "no location": the database refuses a blank one.
+    await expect(t.owner.query(`UPDATE vehicles SET japan_location = '  ' WHERE id = $1`, [id])).rejects.toThrow(/vehicles_japan_location_chk/);
+  });
 });

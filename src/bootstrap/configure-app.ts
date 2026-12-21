@@ -4,10 +4,14 @@ import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swag
 import { toOpenApiSchema } from '../common/openapi/api-responses.js';
 import { errorResponseSchema } from '../common/openapi/response-schemas.js';
 import cookieParser from 'cookie-parser';
+import { json } from 'express';
 import helmet from 'helmet';
 import { AllExceptionsFilter } from '../common/http/all-exceptions.filter.js';
 import { requestContextMiddleware } from '../common/http/request-context.middleware.js';
 import { AppConfig } from '../config/app-config.js';
+
+/** Routes whose JSON body may be up to 10 MB (the vehicle list import). */
+const LARGE_JSON_ROUTES = ['/api/v1/vehicle-imports/extract', '/api/v1/vehicle-imports/commit'];
 
 /**
  * HTTP hardening and routing, shared by `main.ts` and the e2e tests so both
@@ -34,6 +38,9 @@ export function configureApp(app: NestExpressApplication): void {
   app.use(cookieParser());
 
   // JSON only, small bodies. Multipart is handled (with its own limits) by multer on upload routes.
+  // The vehicle list import sends a whole file's rows as JSON (up to 2,000 rows): these two routes
+  // take up to 10 MB, parsed here first so the global parser skips them.
+  app.use(LARGE_JSON_ROUTES, json({ limit: '10mb' }));
   app.useBodyParser('json', { limit: '100kb' });
 
   app.enableCors({

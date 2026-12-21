@@ -80,7 +80,8 @@ export interface ChargeLine {
 export interface LandedPriceBreakdown {
   readonly carCostJPY: number;
   readonly agentFeeJPY: number;
-  readonly japanLocation: string;
+  /** Null when the vehicle has no Japan location yet: the location charge is then 0. */
+  readonly japanLocation: string | null;
   readonly locationChargeJPY: number;
   readonly fobJPY: number;
   readonly jpyPerNzd: number;

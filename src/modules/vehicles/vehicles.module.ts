@@ -24,6 +24,6 @@ import { VehiclesService } from './vehicles.service.js';
     VehicleUploadLogsRepository,
     VehicleExpiryWorker,
   ],
-  exports: [VehiclesRepository],
+  exports: [VehiclesRepository, VehiclesService],
 })
 export class VehiclesModule {}

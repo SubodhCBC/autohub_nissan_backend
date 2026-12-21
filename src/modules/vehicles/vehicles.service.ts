@@ -34,6 +34,12 @@ import type {
 } from './vehicles.schemas.js';
 
 const IMAGE_URL_TTL_SECONDS = 300;
+
+/** One saved row of a batch, in row order. */
+export interface SavedBatchRow {
+  readonly id: string;
+  readonly action: 'CREATED' | 'UPDATED';
+}
 /** Roles that may read a vehicle's internal memo (Autohub staff; never dealers or Heiwa Auto). */
 const MEMO_ROLES = new Set(['AUTOHUB_ADMIN', 'READONLY_AUDITOR']);
 /** Update fields that are lists of related rows, not values on the vehicle row: left out of audit changes. */
@@ -121,7 +127,7 @@ export class VehiclesService {
     try {
       const { created, currentSettings } = await this.db.asCurrentUser(async (tx) => {
         const snapshot = await this.settings.getSnapshot(tx);
-        const japanLocation = this.resolveJapanLocation(fields.japanLocation, snapshot);
+        const japanLocation = this.resolveOptionalLocation(fields.japanLocation, snapshot) ?? null;
         const stockId = fields.stockId ?? (await this.assignStockIds(tx, 1, []))[0]!;
         const item = { ...fields, stockId };
         await this.assertNoConflicts(tx, [{ stockId, vinChassis: item.vinChassis }]);
@@ -180,11 +186,23 @@ export class VehiclesService {
     }
   }
 
-  async batchCreate(input: BatchCreateVehiclesInput): Promise<BatchVehiclesResponse> {
+  /**
+   * `options.afterSave` runs in the same transaction once every row is saved, with each row's
+   * vehicle and whether it was created or updated (in row order); the vehicle list import uses it
+   * to record its batch. `options.timeoutMs` raises the transaction's time limit for large batches.
+   */
+  async batchCreate(
+    input: BatchCreateVehiclesInput,
+    options: {
+      readonly timeoutMs?: number;
+      readonly afterSave?: (tx: Tx, saved: readonly SavedBatchRow[]) => Promise<void>;
+    } = {},
+  ): Promise<BatchVehiclesResponse> {
     try {
       const { createdList, summary, currentSettings } = await this.db.asCurrentUser(async (tx) => {
         const snapshot = await this.settings.getSnapshot(tx);
-        const resolvedLocations = input.vehicles.map((item) => this.resolveJapanLocation(item.japanLocation, snapshot));
+        // A row without a Japan location: a new vehicle gets none (NULL), an updated one keeps its own.
+        const resolvedLocations = input.vehicles.map((item) => this.resolveOptionalLocation(item.japanLocation, snapshot));
         const updateTargets = input.upsert
           ? await this.planUpsertTargets(tx, input.vehicles)
           : input.vehicles.map(() => null);
@@ -216,13 +234,14 @@ export class VehiclesService {
         const now = new Date();
         const listingExpiresAt = new Date(now.getTime() + snapshot.listingHours * 3_600_000);
         const savedIds: string[] = [];
+        const saved: SavedBatchRow[] = [];
         const counts = { created: 0, updated: 0, autoMatchedVehicles: 0, autoMatchedPhotos: 0 };
 
         for (const [index, item] of input.vehicles.entries()) {
           const existingId = updateTargets[index];
           let vehicleId: string;
           if (existingId) {
-            await this.vehicles.update(tx, existingId, toBatchUpdate(item), resolvedLocations[index]!);
+            await this.vehicles.update(tx, existingId, toBatchUpdate(item), resolvedLocations[index]);
             await this.photos.appendImages(
               tx,
               existingId,
@@ -238,7 +257,7 @@ export class VehiclesService {
           } else {
             const created = await this.vehicles.create(tx, {
               input: { ...item, stockId: stockIds[index]! },
-              japanLocation: resolvedLocations[index]!,
+              japanLocation: resolvedLocations[index] ?? null,
               publish: input.publish,
               publishedAt: now,
               listingExpiresAt: input.publish ? listingExpiresAt : undefined,
@@ -256,7 +275,9 @@ export class VehiclesService {
             counts.autoMatchedPhotos += autoMatched.added;
           }
           savedIds.push(vehicleId);
+          saved.push({ id: vehicleId, action: existingId ? 'UPDATED' : 'CREATED' });
         }
+        if (options.afterSave) await options.afterSave(tx, saved);
 
         const rows: VehicleWithRelations[] = [];
         for (const id of savedIds) {
@@ -290,7 +311,7 @@ export class VehiclesService {
         }
 
         return { createdList: rows, summary: counts, currentSettings: snapshot };
-      });
+      }, options.timeoutMs ? { timeoutMs: options.timeoutMs } : undefined);
 
       const items = await Promise.all(
         createdList.map((row) =>
@@ -320,8 +341,7 @@ export class VehiclesService {
         }
 
         const snapshot = await this.settings.getSnapshot(tx);
-        const nextLocation =
-          input.japanLocation !== undefined ? this.resolveJapanLocation(input.japanLocation, snapshot) : undefined;
+        const nextLocation = this.resolveOptionalLocation(input.japanLocation, snapshot);
 
         if (input.stockId !== undefined || input.vinChassis !== undefined) {
           await this.assertNoConflicts(
@@ -390,7 +410,8 @@ export class VehiclesService {
         }
 
         const snapshot = await this.settings.getSnapshot(tx);
-        this.resolveJapanLocation(existing.japanLocation, snapshot);
+        // No Japan location is allowed (the location charge is 0); a set one must still be configured.
+        this.resolveOptionalLocation(existing.japanLocation, snapshot);
         await this.assertNoConflicts(tx, [{ stockId: existing.stockId, vinChassis: existing.vinChassis }], id);
 
         if (existing.images.some((img) => img.storedFile?.status === 'INFECTED')) {
@@ -571,6 +592,14 @@ export class VehiclesService {
       throw new BadRequestException(`Japan location "${inputLocation}" has no configured location charge (${valid})`);
     }
     return match.location;
+  }
+
+  /** undefined → leave as is, null → no location, text → the configured location it names. */
+  private resolveOptionalLocation(
+    inputLocation: string | null | undefined,
+    snapshot: ProgrammeSettingsRecord,
+  ): string | null | undefined {
+    return inputLocation == null ? inputLocation : this.resolveJapanLocation(inputLocation, snapshot);
   }
 
   private async assertNoConflicts(

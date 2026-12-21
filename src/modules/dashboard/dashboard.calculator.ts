@@ -48,7 +48,7 @@ export interface DashboardVehicleInput {
   readonly listingExpiresAt: Date | null;
   readonly soldAt: Date | null;
   readonly carCostJPY: number;
-  readonly japanLocation: string;
+  readonly japanLocation: string | null;
   readonly imageCount: number;
   /** First photo: the stored file (to sign a URL for) or an external link. */
   readonly firstImage: { readonly storedFileId: string | null; readonly externalUrl: string | null } | null;

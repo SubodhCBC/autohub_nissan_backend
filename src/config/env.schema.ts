@@ -116,6 +116,15 @@ export const envSchema = z
     /** Azure Communication Services endpoint, e.g. https://<resource>.communication.azure.com */
     ACS_ENDPOINT: optionalString.pipe(z.url({ protocol: /^https$/ }).optional()),
 
+    /**
+     * Translation and column matching for the vehicle list import (/admin/upload). `none`: rules and
+     * dictionaries only; cells they cannot translate stay as written, with a warning. `groq`: the
+     * rest goes to Groq (cell text and headers only, never user details).
+     */
+    AI_PROVIDER: z.enum(['none', 'groq']).default('none'),
+    GROQ_API_KEY: optionalString.pipe(z.string().min(20, { message: 'does not look like a Groq API key' }).optional()),
+    GROQ_MODEL: z.string().trim().min(1).max(100).default('openai/gpt-oss-120b'),
+
     /** Azure Monitor / Application Insights. Read by src/instrumentation.ts before the app starts. */
     APPLICATIONINSIGHTS_CONNECTION_STRING: optionalString,
   })
@@ -139,6 +148,10 @@ export const envSchema = z
 
     if (env.MAIL_TRANSPORT === 'acs' && !env.ACS_ENDPOINT) {
       ctx.addIssue({ code: 'custom', path: ['ACS_ENDPOINT'], message: 'is required when MAIL_TRANSPORT=acs' });
+    }
+
+    if (env.AI_PROVIDER === 'groq' && !env.GROQ_API_KEY) {
+      ctx.addIssue({ code: 'custom', path: ['GROQ_API_KEY'], message: 'is required when AI_PROVIDER=groq' });
     }
 
     if (env.COOKIE_SAME_SITE === 'none' && !env.COOKIE_SECURE) {

@@ -231,7 +231,8 @@ const vehicleFieldsObject = z.strictObject({
   inspectionDate: inspectionDateSchema.optional(),
   conditionReportUrl: httpsUrlSchema.optional(),
   location: optional(text(200)),
-  japanLocation: text(100),
+  /** A Settings location; left out, the vehicle has none yet and its location charge is 0. */
+  japanLocation: optional(text(100)),
   knownDefects: z.array(z.string().trim().min(1).max(200)).max(50).default([]),
   carCostJPY: z.number().int().positive().max(1_000_000_000),
   stockReference: optional(text(64)),
@@ -354,7 +355,8 @@ export const updateVehicleSchema = z
     inspectionDate: inspectionDateSchema.nullable().optional(),
     conditionReportUrl: httpsUrlSchema.nullable().optional(),
     location: text(200).optional(),
-    japanLocation: text(100).optional(),
+    /** null or '' clears it: the location charge is then 0. */
+    japanLocation: clearable(text(100)),
     knownDefects: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
     carCostJPY: z.number().int().positive().max(1_000_000_000).optional(),
     stockReference: clearable(text(64)),

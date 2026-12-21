@@ -20,7 +20,7 @@ import type {
 export class PricingService {
   calculateLandedPrice(
     carCostJPY: number,
-    japanLocation: string,
+    japanLocation: string | null,
     config: PricingConfig,
     calculatedAt?: Date,
   ): LandedPriceBreakdown {

@@ -13,6 +13,8 @@ import { DatabaseService } from '../../src/database/database.service.js';
 import { MailOutboxWorker } from '../../src/modules/mail/mail-outbox.worker.js';
 import { outboxAad } from '../../src/modules/mail/mail.service.js';
 import { MailTransport, type MailMessage } from '../../src/modules/mail/mail-transport.js';
+import { AiClient } from '../../src/modules/vehicle-import/csv/ai-client.js';
+import type { z } from 'zod';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
 
@@ -30,6 +32,37 @@ export class CapturingMailer extends MailTransport {
     const code = message?.text.match(/\b(\d{6})\b/)?.[1];
     if (!code) throw new Error(`No code emailed to ${email}`);
     return code;
+  }
+}
+
+/**
+ * Stands in for the AI provider so no test calls an outside service. Translations come from
+ * `translations` (else "EN:<text>"); column matching from `columns` (header → field and headerEn).
+ * `failing` makes every call fail, as an outage would.
+ */
+export class FakeAiClient {
+  enabled = true;
+  failing = false;
+  readonly calls: string[] = [];
+  readonly translations = new Map<string, string>();
+  readonly columns = new Map<string, { field: string | null; confidence: number; headerEn: string }>();
+
+  async json<T>(task: string, _system: string, user: unknown, schema: z.ZodType<T>): Promise<T> {
+    this.calls.push(task);
+    if (this.failing) throw new Error('AI provider answered 503');
+    const input = user as {
+      items?: { i: number; ja: string }[];
+      columns?: { index: number; header: string }[];
+    };
+    const answer = task === 'column-match'
+      ? {
+          columns: (input.columns ?? []).map((c) => ({
+            index: c.index,
+            ...(this.columns.get(c.header) ?? { field: null, confidence: 0, headerEn: `EN:${c.header}` }),
+          })),
+        }
+      : { items: (input.items ?? []).map((item) => ({ i: item.i, en: this.translations.get(item.ja) ?? `EN:${item.ja}` })) };
+    return schema.parse(answer);
   }
 }
 
@@ -61,6 +94,7 @@ export interface SignedInUser extends TestUser {
  */
 export class TestApp {
   readonly mailer = new CapturingMailer();
+  readonly ai = new FakeAiClient();
   app!: NestExpressApplication;
   /** Owner connection (migration role) — fixtures and assertions only. */
   owner!: pg.Pool;
@@ -69,6 +103,8 @@ export class TestApp {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(MailTransport)
       .useValue(this.mailer)
+      .overrideProvider(AiClient)
+      .useValue(this.ai)
       .compile();
     this.app = moduleRef.createNestApplication<NestExpressApplication>({ bodyParser: false, logger: ['error'] });
     configureApp(this.app);

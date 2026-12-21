@@ -120,8 +120,8 @@ Editable by `AUTOHUB_ADMIN` from `/admin/settings` (`AdminSettingsView.tsx`):
 | `knownDefects` | `string[]` | Pipe-separated `\|` in CSV, newline-separated in single form |
 | `inspectionDate` | `YYYY-MM-DD?` | Must not be in the future |
 | `conditionReportUrl` | `https://...`? | Optional URL (flagged as tracked optional in batch UI) |
-| `location` | `string` | Free-text yard/port description (defaults to `"${japanLocation} yard"`) |
-| `japanLocation` | `string` | Must match a configured `PricingConfig.locationCharges[].location` (case-insensitive) |
+| `location` | `string` | Free-text yard/port description (defaults to `"${japanLocation} yard"`, or `"Japan"` without a Japan location) |
+| `japanLocation` | `string \| null` | Optional. When set, must match a configured `PricingConfig.locationCharges[].location` (case-insensitive). `null` (left out on create, `null` or `""` on PATCH) means not set yet: the location charge is `0`. A vehicle without one can be published. A batch update row without one keeps the vehicle's location. |
 | `carCostJPY` | `number > 0` | Base vehicle cost in JPY before agent fee and location charge |
 | `images` | `string[]` | Up to 6 uploaded JPEG file refs (`StoredFile`) or direct image URLs (non-webpage links) |
 | `supportingDocuments` | `{ name, type, url, size?, uploadedAt? }[]?` | Optional vehicle docs |
@@ -178,7 +178,7 @@ Every monetary calculation rounds intermediate steps to 2 decimal places (`round
 ### 4.1 Components A + B (Total Buy Price — Fixed & Identical for Every Dealer)
 
 1. **Agent fee (`JPY`):** Sort `agentFeeBrackets` ascending by `minCarCostJPY`; pick the bracket with the highest `minCarCostJPY <= carCostJPY` (boundary values go to the higher bracket).
-2. **Location charge (`JPY`):** Case-insensitive lookup of `vehicle.japanLocation` in `locationCharges` (else `0`).
+2. **Location charge (`JPY`):** Case-insensitive lookup of `vehicle.japanLocation` in `locationCharges` (else `0`, also when `japanLocation` is `null`).
 3. **FOB (`JPY`):** `carCostJPY + agentFeeJPY + locationChargeJPY`.
 4. **FOB (`NZD`) = Component A:** `round2(fobJPY / jpyPerNzd)`.
 5. **Customs value (`NZD`):** `round2(fobNZD + round2(declaredFreightNZD))`.
@@ -463,6 +463,21 @@ Only the importing admin's own uploads count as photos. A loaded vehicle is a `D
 
 There is no route to clear `importFlag`; a later import of the same chassis replaces it.
 
+
+### 9.3 Vehicle list import: extract and commit (`/admin/upload`, admins, built 21 Dec 2026)
+
+The browser reads the .csv / .tsv and sends its headers and rows as JSON. Both routes take up to 10 MB and need `vehicles:batch-import`.
+
+1. **Extract:** `POST /vehicle-imports/extract` `{ fileName, encoding, delimiter, headers, rows: [{ line, cells }] }` → 200 `{ columns, rows, stats }`, as in the frontend contract (`schema.ts`, "Vehicle CSV import"). Columns are matched by exact name, then built-in synonyms plus rows of `vehicle_import_column_synonyms` (added by SQL), then one AI call for the rest. Cells go through dictionaries and unit / era rules first; only what is left is translated, cached by (field, text) in `vehicle_import_translations`. A translation failure never fails the request: the cell keeps its text with the warning "Couldn't translate automatically. Check this value." Limits: 60 columns and 2,000 rows (413), 500 characters a cell (422). 422 when no column matches any required field. Japan location is optional: a row without one has no error, and commit saves it with `japanLocation: null` (location charge 0). Rate limit: 30 extracts an hour.
+2. **Commit:** `POST /vehicle-imports/commit` with `Idempotency-Key` → 201 `{ importBatchId, publish, createdCount, updatedCount, totalNZD, vehicles }`, or 422 with the standard body plus `rows: [{ line, errors: [{ field, message }] }]` and nothing saved. Saves through the same batch upsert as `POST /vehicles/batch` (`upsert: true`), in one transaction, and records the run as an import batch (`source: CSV_UPLOAD`, `fileName`).
+
+`GET /vehicle-imports` and `GET /vehicle-imports/:id` now return `source` (`NFS_FOLDER` | `CSV_UPLOAD`) and `fileName` (null for NFS folders). A vehicle list batch is named `csv_<yyyymmdd>_<hhmmss>_<4 hex>` (UTC).
+
+Differences from the contract to keep in sync:
+- `auctionCondition` must also read as a grade and condition (`4 BB`, `3.5 CC`, `R CB`), because the batch upsert requires it: message "Grade and condition, e.g. 4 BB or 3.5 CC".
+- `firstRegistration` must lie between 1990.01 and December of this year ("At least 1990.01" / "At most <year>.12").
+- In extract, a sold chassis is a row-level error (`field: null`); in a commit 422 it is on `vinChassis`, as in the contract's examples.
+- Audit actions are `vehicles.import_extracted` and `vehicles.import_committed` (Inventory category), not `vehicle_import.*`.
 
 ## 10. Nissan Dealer Management: NFS and NNZ (built 16 Dec 2026)
 
