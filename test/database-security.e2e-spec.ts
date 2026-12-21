@@ -185,6 +185,7 @@ describe('Database security baseline (e2e)', () => {
       'idempotency_keys',
       'stored_file_releases',
       'file_upload_intents',
+      'dealer_user_restrictions',
     ]) {
       const { rows } = await asApp<{ n: number }>({}, `SELECT count(*)::int AS n FROM "${table}"`);
       expect({ table, n: rows[0]!.n }).toEqual({ table, n: 0 });
@@ -404,7 +405,7 @@ describe('Database security baseline (e2e)', () => {
     }
   });
 
-  it('lets Nissan staff record only their own approval and stop purchases, nothing else', async () => {
+  it('lets Nissan staff manage dealerships, but never their identity or the other organisation\'s approval', async () => {
     const pendingId = randomUUID();
     await owner.query(
       `INSERT INTO dealers (id, dealer_code, legal_name, status, updated_at) VALUES ($1, $2, 'RLS Nissan', 'PENDING_APPROVAL', now())`,
@@ -413,13 +414,32 @@ describe('Database security baseline (e2e)', () => {
     const nfsCtx = { role: 'NISSAN_FINANCIAL_SERVICES', userId: randomUUID() };
     const nnzCtx = { role: 'NISSAN_NZ', userId: randomUUID() };
 
-    // They read every dealership, and nothing about vehicles, purchases, users or the audit log.
+    // They read every dealership, and nothing about vehicles, purchases or files.
     const seen = await asApp<{ id: string }>(nfsCtx, 'SELECT id FROM dealers WHERE id = ANY($1::uuid[])', [[pendingId, dealerA]]);
     expect(seen.rows.map((r) => r.id).sort()).toEqual([pendingId, dealerA].sort());
-    for (const table of ['vehicles', 'purchases', 'users', 'audit_logs', 'stored_files']) {
+    for (const table of ['vehicles', 'purchases', 'stored_files']) {
       const { rows } = await asApp<{ n: number }>(nfsCtx, `SELECT count(*)::int AS n FROM "${table}"`);
       expect({ table, n: rows[0]!.n }).toEqual({ table, n: 0 });
     }
+
+    // Of the audit log, only dealer events; of users, dealer users and whoever acted on a dealership.
+    const auditDealer = randomUUID();
+    const auditOther = randomUUID();
+    const actor = randomUUID();
+    await owner.query(
+      `INSERT INTO users (id, email, full_name, role, status, updated_at) VALUES ($1, $2, 'RLS Actor', 'AUTOHUB_ADMIN', 'ACTIVE', now())`,
+      [actor, `rls.actor.${actor.slice(0, 8)}@test.autohub.local`],
+    );
+    await owner.query(
+      `INSERT INTO audit_logs (id, action, outcome, actor_user_id, target_type, target_id) VALUES
+         ($1, 'dealers.updated', 'SUCCESS', $3, 'dealer', $4),
+         ($2, 'auth.login.succeeded', 'SUCCESS', $5::uuid, 'user', $5::text)`,
+      [auditDealer, auditOther, actor, pendingId, adminStaff],
+    );
+    const audit = await asApp<{ id: string }>(nnzCtx, 'SELECT id FROM audit_logs WHERE id = ANY($1::uuid[])', [[auditDealer, auditOther]]);
+    expect(audit.rows.map((r) => r.id)).toEqual([auditDealer]);
+    const people = await asApp<{ id: string }>(nnzCtx, 'SELECT id FROM users WHERE id = ANY($1::uuid[])', [[userA, actor, adminStaff]]);
+    expect(people.rows.map((r) => r.id).sort()).toEqual([userA, actor].sort());
 
     await expect(
       asApp(nfsCtx, `UPDATE dealers SET nfs_approved_at = now(), nfs_approved_by_name = 'NFS' WHERE id = $1`, [pendingId]),
@@ -430,15 +450,41 @@ describe('Database security baseline (e2e)', () => {
     await expect(
       asApp(nnzCtx, `UPDATE dealers SET nfs_approved_at = now(), nfs_approved_by_name = 'Forged' WHERE id = $1`, [pendingId]),
     ).rejects.toThrow(/Only Nissan Financial Services/);
+
+    // Stop and suspension, under their own organisation only.
     await expect(
-      asApp(nnzCtx, `UPDATE dealers SET purchasing_stopped_at = now(), purchasing_stopped_by_name = 'NNZ' WHERE id = $1`, [dealerA]),
+      asApp(
+        nnzCtx,
+        `UPDATE dealers SET purchasing_stopped_at = now(), purchasing_stopped_by_name = 'NNZ', purchasing_stopped_by_role = 'NISSAN_NZ' WHERE id = $1`,
+        [dealerA],
+      ),
     ).resolves.toMatchObject({ rowCount: 1 });
-    await expect(asApp(nnzCtx, `UPDATE dealers SET status = 'SUSPENDED' WHERE id = $1`, [dealerA])).rejects.toThrow(
-      /Only AutoHub administrators may suspend/,
-    );
-    await expect(asApp(nnzCtx, `UPDATE dealers SET address = 'Elsewhere' WHERE id = $1`, [dealerA])).rejects.toThrow(
-      /only review dealerships/,
-    );
+    await expect(
+      asApp(
+        nnzCtx,
+        `UPDATE dealers SET purchasing_stopped_at = now(), purchasing_stopped_by_name = 'NNZ', purchasing_stopped_by_role = 'NISSAN_FINANCIAL_SERVICES' WHERE id = $1`,
+        [dealerA],
+      ),
+    ).rejects.toThrow(/under your own organisation/);
+    await expect(
+      asApp(
+        nfsCtx,
+        `UPDATE dealers SET status = 'SUSPENDED', suspended_at = now(), suspended_by_name = 'NFS', suspended_by_role = 'NISSAN_FINANCIAL_SERVICES', suspension_reason = 'x' WHERE id = $1`,
+        [dealerA],
+      ),
+    ).resolves.toMatchObject({ rowCount: 1 });
+    await expect(
+      asApp(
+        nfsCtx,
+        `UPDATE dealers SET status = 'SUSPENDED', suspended_at = now(), suspended_by_name = 'NFS', suspended_by_role = 'NISSAN_NZ', suspension_reason = 'x' WHERE id = $1`,
+        [dealerA],
+      ),
+    ).rejects.toThrow(/under your own organisation/);
+
+    // Details and compliance centre, but never the dealership's identity; never users.
+    await expect(
+      asApp(nnzCtx, `UPDATE dealers SET address = 'Elsewhere', compliance_centre_id = 'AKL', cvs_option = 'OWN_ACCOUNT' WHERE id = $1`, [dealerA]),
+    ).resolves.toMatchObject({ rowCount: 1 });
     await expect(asApp(nnzCtx, `UPDATE dealers SET legal_name = 'Renamed' WHERE id = $1`, [dealerA])).rejects.toThrow(
       /protected dealership fields/i,
     );
@@ -446,24 +492,23 @@ describe('Database security baseline (e2e)', () => {
       asApp(nnzCtx, `UPDATE users SET role = 'AUTOHUB_ADMIN' WHERE id = $1`, [userA]),
     ).resolves.toMatchObject({ rowCount: 0 });
 
-    // They tell a dealership about their decision, and nobody else.
-    await expect(
+    // They notify a dealership (or one of its users), AutoHub and each other; nobody else.
+    const insertNotice = (ctx: typeof nnzCtx, targetRole: string, dealerId: string | null, userId: string | null = null) =>
       asApp(
-        nnzCtx,
-        `INSERT INTO notifications (id, type, title, description, target_role, dealer_id, link_url)
-         VALUES (gen_random_uuid(), 'DEALER_PURCHASING_STOPPED', 't', 'd', 'DEALER', $1, '/dealer/profile')`,
-        [dealerA],
-      ),
-    ).resolves.toMatchObject({ rowCount: 1 });
-    await expect(
-      asApp(
-        nnzCtx,
-        `INSERT INTO notifications (id, type, title, description, target_role, dealer_id, link_url)
-         VALUES (gen_random_uuid(), 'DEALER_APPLICATION', 't', 'd', 'AUTOHUB_ADMIN', NULL, '/x')`,
-      ),
-    ).rejects.toThrow(/row-level security/);
+        ctx,
+        `INSERT INTO notifications (id, type, title, description, target_role, dealer_id, user_id, link_url)
+         VALUES (gen_random_uuid(), 'DEALER_PURCHASING_STOPPED', 't', 'd', $1::"UserRole", $2, $3, '/x')`,
+        [targetRole, dealerId, userId],
+      );
+    await expect(insertNotice(nnzCtx, 'DEALER', dealerA)).resolves.toMatchObject({ rowCount: 1 });
+    await expect(insertNotice(nnzCtx, 'DEALER', dealerA, userA)).resolves.toMatchObject({ rowCount: 1 });
+    await expect(insertNotice(nnzCtx, 'AUTOHUB_ADMIN', null)).resolves.toMatchObject({ rowCount: 1 });
+    await expect(insertNotice(nnzCtx, 'NISSAN_FINANCIAL_SERVICES', null)).resolves.toMatchObject({ rowCount: 1 });
+    await expect(insertNotice(nnzCtx, 'HEIWA_AUTO', null)).rejects.toThrow(/row-level security/);
+    await expect(insertNotice(nnzCtx, 'DEALER', null)).rejects.toThrow(/row-level security/);
+    await expect(insertNotice(nnzCtx, 'AUTOHUB_ADMIN', null, adminStaff)).rejects.toThrow(/row-level security/);
 
-    // The checks keep an approval or a stop recorded together with who gave it.
+    // The checks keep an approval, a stop or a suspension recorded together with who gave it.
     await expect(
       owner.query(`UPDATE dealers SET nfs_approved_at = now(), nfs_approved_by_name = NULL WHERE id = $1`, [pendingId]),
     ).rejects.toThrow(/dealers_nfs_approval_chk/);
@@ -472,6 +517,89 @@ describe('Database security baseline (e2e)', () => {
         pendingId,
       ]),
     ).rejects.toThrow(/dealers_purchasing_stop_chk/);
+    await expect(
+      owner.query(`UPDATE dealers SET purchasing_stopped_by_role = 'NISSAN_NZ' WHERE id = $1`, [pendingId]),
+    ).rejects.toThrow(/dealers_purchasing_stop_role_chk/);
+    await expect(
+      owner.query(`UPDATE dealers SET suspended_at = now(), suspended_by_name = 'x', suspension_reason = 'x' WHERE id = $1`, [pendingId]),
+    ).rejects.toThrow(/dealers_suspension_chk/);
+  });
+
+  it('lets only Nissan staff restrict dealer users, as themselves; a dealer user reads only its own restriction', async () => {
+    const nissanUser = randomUUID();
+    await owner.query(
+      `INSERT INTO users (id, email, full_name, role, status, updated_at) VALUES ($1, $2, 'RLS NFS', 'NISSAN_FINANCIAL_SERVICES', 'ACTIVE', now())`,
+      [nissanUser, `rls.nfs.${nissanUser.slice(0, 8)}@test.autohub.local`],
+    );
+    const nfsCtx = { role: 'NISSAN_FINANCIAL_SERVICES', userId: nissanUser };
+    const emailA = `rls.${userA.slice(0, 8)}@test.autohub.local`;
+    const insert = (ctx: { role: string; userId?: string; dealerId?: string }, role: string, by: string, email = emailA) =>
+      asApp(
+        ctx,
+        `INSERT INTO dealer_user_restrictions (id, dealer_id, email, user_name, reason, restricted_by_role, restricted_by_user_id, restricted_by_name)
+         VALUES (gen_random_uuid(), $1, $2, 'RLS Test', 'Left', $3::"UserRole", $4, 'RLS NFS')`,
+        [dealerA, email, role, by],
+      );
+
+    await expect(insert(nfsCtx, 'NISSAN_FINANCIAL_SERVICES', nissanUser)).resolves.toMatchObject({ rowCount: 1 });
+    await expect(insert(nfsCtx, 'NISSAN_NZ', nissanUser)).rejects.toThrow(/row-level security/);
+    await expect(insert(nfsCtx, 'NISSAN_FINANCIAL_SERVICES', adminStaff)).rejects.toThrow(/row-level security/);
+    await expect(insert({ role: 'AUTOHUB_ADMIN', userId: adminStaff }, 'NISSAN_FINANCIAL_SERVICES', adminStaff)).rejects.toThrow(
+      /row-level security/,
+    );
+    await expect(
+      insert({ role: 'DEALER', userId: userA, dealerId: dealerA }, 'NISSAN_FINANCIAL_SERVICES', userA),
+    ).rejects.toThrow(/row-level security/);
+
+    const id = randomUUID();
+    await owner.query(
+      `INSERT INTO dealer_user_restrictions (id, dealer_id, email, user_name, reason, restricted_by_role, restricted_by_user_id, restricted_by_name)
+       VALUES ($1, $2, $3, 'RLS Test', 'Left', 'NISSAN_FINANCIAL_SERVICES', $4, 'RLS NFS')`,
+      [id, dealerA, emailA, nissanUser],
+    );
+    const readers: [string, { role: string; userId?: string; dealerId?: string }, number][] = [
+      ['nissan', nfsCtx, 1],
+      ['admin', { role: 'AUTOHUB_ADMIN', userId: adminStaff }, 1],
+      ['auditor', { role: 'READONLY_AUDITOR', userId: randomUUID() }, 1],
+      ['restricted user', { role: 'DEALER', userId: userA, dealerId: dealerA }, 1],
+      ['other dealer', { role: 'DEALER', userId: userB, dealerId: dealerB }, 0],
+      ['same dealer, forged user', { role: 'DEALER', userId: randomUUID(), dealerId: dealerA }, 0],
+      ['heiwa', { role: 'HEIWA_AUTO', userId: randomUUID() }, 0],
+    ];
+    for (const [who, ctx, n] of readers) {
+      const { rowCount } = await asApp(ctx, 'SELECT 1 FROM dealer_user_restrictions WHERE id = $1', [id]);
+      expect({ who, n: rowCount }).toEqual({ who, n });
+    }
+    expect((await asAuth({ role: 'SYSTEM' }, 'SELECT 1 FROM dealer_user_restrictions WHERE id = $1', [id])).rowCount).toBe(1);
+
+    // Lifting is Nissan's alone; nobody edits a restriction in place.
+    expect((await asApp({ role: 'AUTOHUB_ADMIN', userId: adminStaff }, 'DELETE FROM dealer_user_restrictions WHERE id = $1', [id])).rowCount).toBe(0);
+    expect((await asApp({ role: 'DEALER', userId: userA, dealerId: dealerA }, 'DELETE FROM dealer_user_restrictions WHERE id = $1', [id])).rowCount).toBe(0);
+    expect((await asApp(nfsCtx, 'DELETE FROM dealer_user_restrictions WHERE id = $1', [id])).rowCount).toBe(1);
+    await expect(asApp(nfsCtx, `UPDATE dealer_user_restrictions SET reason = 'x' WHERE id = $1`, [id])).rejects.toThrow(/permission denied/);
+
+    // One restriction per dealership and email, stored lower-case, by a Nissan role.
+    await expect(insert(nfsCtx, 'NISSAN_FINANCIAL_SERVICES', nissanUser)).rejects.toThrow(/dealer_user_restrictions_dealer_id_email_key/);
+    await expect(insert(nfsCtx, 'NISSAN_FINANCIAL_SERVICES', nissanUser, 'Upper@Test.Local')).rejects.toThrow(
+      /dealer_user_restrictions_email_chk/,
+    );
+    await expect(
+      owner.query(
+        `INSERT INTO dealer_user_restrictions (id, dealer_id, email, user_name, reason, restricted_by_role, restricted_by_name)
+         VALUES (gen_random_uuid(), $1, 'x@test.local', 'X', 'r', 'AUTOHUB_ADMIN', 'X')`,
+        [dealerA],
+      ),
+    ).rejects.toThrow(/dealer_user_restrictions_role_chk/);
+
+    // A notification for one user reaches that user only.
+    const noticeId = randomUUID();
+    await owner.query(
+      `INSERT INTO notifications (id, type, title, description, target_role, dealer_id, user_id, link_url)
+       VALUES ($1, 'DEALER_USER_RESTRICTED', 't', 'd', 'DEALER', $2, $3, '/x')`,
+      [noticeId, dealerA, userA],
+    );
+    expect((await asApp({ role: 'DEALER', userId: userA, dealerId: dealerA }, 'SELECT 1 FROM notifications WHERE id = $1', [noticeId])).rowCount).toBe(1);
+    expect((await asApp({ role: 'DEALER', userId: randomUUID(), dealerId: dealerA }, 'SELECT 1 FROM notifications WHERE id = $1', [noticeId])).rowCount).toBe(0);
   });
 
   it('allows only DEALER logins to belong to a dealership', async () => {

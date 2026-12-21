@@ -11,17 +11,25 @@ export const Permission = {
   FilesUpload: 'files:upload',
   FilesRead: 'files:read',
   AuditRead: 'audit:read',
+  /** The dealer approval trail only (approvals, returns, stops, suspensions, user restrictions). */
+  AuditReadApprovals: 'audit:read-approvals',
 
   // Programme domain (Phase 2 — aligned with frontend portal & brief v1.1)
   DealerApplicationSubmit: 'dealer-application:submit',
   TermsAccept: 'terms:accept',
   DealersRead: 'dealers:read',
+  /** Return an application for information, or reject it. */
   DealerApplicationsReview: 'dealer-applications:review',
+  /** Nissan Financial Services' approval of a dealership (its own endpoint). */
+  DealersApproveNfs: 'dealers:approve-nfs',
+  /** Nissan New Zealand's approval of a dealership (its own endpoint). */
+  DealersApproveNnz: 'dealers:approve-nnz',
+  /** Edit dealership details and compliance centre; suspend and reinstate. */
   DealersManage: 'dealers:manage',
   /** A dealer edits its own primary contact details. */
   DealerContactUpdate: 'dealer-contact:update',
-  /** Nissan staff stop an approved dealership from buying, or let it buy again. */
-  DealerPurchasingControl: 'dealers:purchasing-control',
+  /** Stop an approved dealership (or one dealer user) from buying, or lift it. */
+  DealersRestrict: 'dealers:restrict',
   SettingsRead: 'settings:read',
   SettingsManage: 'settings:manage',
   StockBrowse: 'stock:browse',
@@ -59,19 +67,27 @@ const DEALER_PERMISSIONS = [
   P.FilesRead,
 ] as const;
 
-/** Nissan Financial Services and Nissan New Zealand: dealer approval and the purchase stop, nothing else. */
+/**
+ * Nissan Financial Services and Nissan New Zealand manage dealerships, from approval to suspension,
+ * and nothing else (no stock, pricing, purchases or platform users). Each approves only through
+ * its own organisation's endpoint.
+ */
 const NISSAN_STAFF_PERMISSIONS = [
   P.DealersRead,
   P.DealerApplicationsReview,
-  P.DealerPurchasingControl,
+  P.DealersManage,
+  P.DealersRestrict,
+  P.AuditReadApprovals,
+  P.ReportsExport,
   P.SettingsRead,
 ] as const;
 
 /** Least-privilege role -> permission matrix. */
 export const ROLE_PERMISSIONS: Readonly<Record<UserRole, ReadonlySet<Permission>>> = {
   DEALER: new Set(DEALER_PERMISSIONS),
-  NISSAN_FINANCIAL_SERVICES: new Set(NISSAN_STAFF_PERMISSIONS),
-  NISSAN_NZ: new Set(NISSAN_STAFF_PERMISSIONS),
+  NISSAN_FINANCIAL_SERVICES: new Set([...NISSAN_STAFF_PERMISSIONS, P.DealersApproveNfs]),
+  NISSAN_NZ: new Set([...NISSAN_STAFF_PERMISSIONS, P.DealersApproveNnz]),
+  /** Reads dealerships only: Nissan manages them. */
   AUTOHUB_ADMIN: new Set([
     P.StockBrowse,
     P.DealerPricingView,
@@ -79,13 +95,13 @@ export const ROLE_PERMISSIONS: Readonly<Record<UserRole, ReadonlySet<Permission>
     P.OrdersReadAll,
     P.OrdersUpdate,
     P.DealersRead,
-    P.DealersManage,
     P.SettingsRead,
     P.SettingsManage,
     P.VehiclesManage,
     P.VehiclesBatchImport,
     P.ReportsExport,
     P.AuditRead,
+    P.AuditReadApprovals,
     P.UsersRead,
     P.UsersManage,
     P.FilesUpload,
@@ -101,6 +117,7 @@ export const ROLE_PERMISSIONS: Readonly<Record<UserRole, ReadonlySet<Permission>
     P.SettingsRead,
     P.ReportsExport,
     P.AuditRead,
+    P.AuditReadApprovals,
     P.UsersRead,
     P.FilesRead,
   ]),

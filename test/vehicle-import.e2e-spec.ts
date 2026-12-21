@@ -289,6 +289,15 @@ describe('NFS Japan vehicle import (e2e)', () => {
     const a = await vehicleByChassis(chassisA);
     expect(a).toMatchObject({ odometer_km: 25_100, status: 'DRAFT', import_batch_id: body.batch.id });
     expect(a.import_flag).toMatch(/800 x 600/);
+    // The admin's vehicle page shows the NFS Japan fields and why the import flagged the vehicle.
+    const view = await t.http().get(`/api/v1/vehicles/${a.id}`).set('Authorization', `Bearer ${admin.accessToken}`).expect(200);
+    expect(view.body).toMatchObject({
+      bodyType: 'Hatchback',
+      yardLocation: 'Yokohama Yard Bay 3',
+      nfsReference: 'NFS-JP-88231',
+      importBatchId: body.batch.id,
+    });
+    expect(view.body.importFlag).toMatch(/800 x 600/);
     expect((await photosOf(a.id)).map((p) => p.original_name)).toEqual([`${chassisA}_01.jpg`, `${chassisA}_02.jpg`]);
     expect(body.batch.issues[3].vehicleId).toBe(a.id);
     expect(await vehicleByChassis(chassisC)).toBeUndefined();

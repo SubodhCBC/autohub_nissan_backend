@@ -83,7 +83,7 @@ src/
     mail/                       encrypted outbox, delivery worker, ACS / console transports
     maintenance/                hourly purge of expired sessions, tokens, challenges, sent mail
     health/                     /health (liveness) and /ready (DB pool + Blob Storage)
-    dealers/                    public registration, review (approve / return / reject), dealer profile + team
+    dealers/                    public registration; Nissan (NFS/NNZ) approval, return, reject, restrict, suspend, user restrictions; dealer profile
     settings/ pricing/          programme settings and the landed-price engine (Components A, B, C)
     vehicles/                   stock, batch import and upsert, publish / withdraw, 72 h auto-withdraw worker,
                                 bulk photos by chassis / VIN, the saved auto-match queue and the upload log
@@ -206,7 +206,7 @@ The e2e suites boot the real application against real Postgres and Azurite:
 - **auth** also covers per-client blocking without account lockout and concurrent wrong passwords.
 - **malware-scan**: quarantine → Event Grid handshake → clean release (exactly once) / infected, webhook authentication.
 - **account-recovery**: reset-code daily cap on a pending account, activation followed by a code sign-in, list filters, the maintenance purge and its lock.
-- **dealers**: the registration → return → resubmit → approval → team invite lifecycle.
+- **dealers**: registration → return → resubmit → per-organisation approval (also two at the same moment), restrict / lift, suspend / reinstate, per-user restriction, Nissan sections, AutoHub read-only, and the approval trail with CSV export.
 - **settings-pricing**: public settings expose registration metadata only, internal Japan pricing and email config are hidden from dealers and Heiwa Auto, only AutoHub admins update settings (audited). The landed-price formula itself is unit-tested.
 - **vehicles**: batch photo upload, batch publish, dealer price hiding, 72 h auto-withdraw, NPS sheet fields (server stock IDs, memo hidden from dealers, auction-grade and history filters, chassis-only upsert including withdrawn vehicles).
 - **purchases**: concurrent Buy Now (exactly one winner), Party A/B emails with CC, Heiwa read-only access, document and vessel gates on the 6-step tracking.
@@ -246,6 +246,7 @@ Target: Azure Container Apps behind Front Door (WAF), PostgreSQL Flexible Server
 ## Known limits and next work
 
 - **The second factor is the user's email inbox.** Whoever controls the mailbox and knows the password can sign in, so the mailbox must itself be protected (the organisation's own MFA on email). An emailed code is weaker than an authenticator app against phishing and mailbox compromise; it was chosen for simpler onboarding.
+- **Dealer management is Nissan's.** NFS and NNZ approve, edit, restrict and suspend dealerships; AutoHub admins only read them. This is enforced by API permissions; RLS still lets the admin role update dealers.
 - **Admin actions need no second approval.** Creating, suspending or reactivating an AutoHub admin emails every other active admin instead.
 - **Infrastructure as code** (Container Apps, Front Door, PostgreSQL, Storage, Key Vault, ACS, Event Grid) is not in this repository yet.
 - **OpenAPI** documents the request and response body of every route (response schemas are Zod mirrors of the response interfaces, checked by `tsc`; an e2e test fails if a route that returns a body has none).

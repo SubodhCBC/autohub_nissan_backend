@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
-  adminUpdateDealerSchema,
   approveDealerSchema,
+  liftNoteSchema,
   registerDealerSchema,
+  restrictDealerUserSchema,
   resubmitDealerSchema,
   stopDealerPurchasingSchema,
+  updateDealerSchema,
 } from './dealers.schemas.js';
 
 describe('dealers schemas', () => {
@@ -39,17 +41,21 @@ describe('dealers schemas', () => {
     expect(resubmitDealerSchema.parse({ address: '123 Main St', note: 'Updated address' }).note).toBe('Updated address');
   });
 
-  it('rejects empty admin updates and non-reviewable statuses', () => {
-    expect(() => adminUpdateDealerSchema.parse({})).toThrow();
-    expect(() => adminUpdateDealerSchema.parse({ status: 'REJECTED' })).toThrow();
+  it('rejects empty updates and status changes (suspension has its own endpoints)', () => {
+    expect(() => updateDealerSchema.parse({})).toThrow();
+    expect(() => updateDealerSchema.parse({ status: 'SUSPENDED' })).toThrow();
+    expect(updateDealerSchema.parse({ complianceCentreId: 'AKL' })).toEqual({ complianceCentreId: 'AKL' });
   });
 
-  it('takes an optional compliance centre on approval and an optional reason on a purchase stop', () => {
-    expect(approveDealerSchema.parse({})).toEqual({});
-    expect(approveDealerSchema.parse({ complianceCentreId: 'AKL' }).complianceCentreId).toBe('AKL');
+  it('takes an optional body on approval and requires a reason to restrict', () => {
+    expect(approveDealerSchema.parse(undefined)).toBeUndefined();
+    expect(approveDealerSchema.parse({ complianceCentreId: 'AKL' })?.complianceCentreId).toBe('AKL');
     expect(() => approveDealerSchema.parse({ complianceCentreId: 'XYZ' })).toThrow();
-    expect(stopDealerPurchasingSchema.parse({})).toEqual({});
+    expect(() => stopDealerPurchasingSchema.parse({})).toThrow(/Give a reason/);
     expect(stopDealerPurchasingSchema.parse({ reason: '  Credit review ' }).reason).toBe('Credit review');
-    expect(() => stopDealerPurchasingSchema.parse({ reason: '' })).toThrow();
+    expect(() => stopDealerPurchasingSchema.parse({ reason: ' ' })).toThrow(/Give a reason/);
+    expect(liftNoteSchema.parse(undefined)).toBeUndefined();
+    expect(liftNoteSchema.parse({ note: 'Cleared' })).toEqual({ note: 'Cleared' });
+    expect(restrictDealerUserSchema.parse({ email: ' Sam@Dealer.NZ ', reason: 'Left company' }).email).toBe('sam@dealer.nz');
   });
 });

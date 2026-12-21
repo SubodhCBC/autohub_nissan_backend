@@ -160,6 +160,20 @@ describe('vehicles schemas', () => {
       expect(parsed.auctionGrade).toBe('R');
       expect(updateVehicleSchema.parse({ remarks: 'Fine' }).memo).toBeUndefined();
     });
+
+    it('takes a body type from the NFS Japan list in any case, and lets an update clear it', () => {
+      expect(createVehicleSchema.parse({ ...npsItem, bodyType: 'hatchback' }).bodyType).toBe('Hatchback');
+      expect(createVehicleSchema.parse({ ...npsItem, bodyType: ' suv ' }).bodyType).toBe('SUV');
+      expect(createVehicleSchema.parse(npsItem).bodyType).toBeUndefined();
+      expect(batchVehicleItemSchema.parse({ ...npsItem, bodyType: '' }).bodyType).toBeUndefined();
+      expect(() => createVehicleSchema.parse({ ...npsItem, bodyType: 'Coupe' })).toThrow(/Body type must be one of/);
+
+      expect(updateVehicleSchema.parse({ bodyType: 'kei' }).bodyType).toBe('Kei');
+      expect(updateVehicleSchema.parse({ bodyType: null }).bodyType).toBeNull();
+      expect(updateVehicleSchema.parse({ bodyType: '' }).bodyType).toBeNull();
+      expect(updateVehicleSchema.parse({ remarks: 'Fine' }).bodyType).toBeUndefined();
+      expect(() => updateVehicleSchema.parse({ bodyType: 'Coupe' })).toThrow(/Body type must be one of/);
+    });
   });
 });
 

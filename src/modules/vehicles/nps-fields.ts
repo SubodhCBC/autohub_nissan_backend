@@ -15,6 +15,8 @@ export const FUEL_TYPES = [...NPS_FUELS, ...LEGACY_FUELS] as const;
 
 export const NPS_WELFARE = ['Taxable', 'Non-taxable'] as const;
 export const NPS_HISTORY = ['General', 'Rental', 'Lease (business use)'] as const;
+/** Body types of the NFS Japan vehicle file; vehicles entered by hand use the same list. */
+export const BODY_TYPES = ['Hatchback', 'Sedan', 'SUV', 'Wagon', 'MPV', 'Van', 'Ute', 'Kei'] as const;
 export const NPS_INSPECTION_DEREGISTERED = 'Deregistered';
 
 /** Auction grade: R, RA, S or 1–6 in half steps. */

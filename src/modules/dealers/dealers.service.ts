@@ -1,5 +1,4 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import { RequestContext } from '../../common/context/request-context.js';
 import { toCursorPage, toNumberedPage, type Page } from '../../common/http/pagination.js';
 import type { Principal } from '../../common/context/principal.js';
@@ -7,26 +6,39 @@ import type { Tx } from '../../database/database.service.js';
 import { DatabaseService } from '../../database/database.service.js';
 import { isUniqueViolation } from '../../database/prisma-errors.js';
 import { AuditAction } from '../audit/audit-actions.js';
+import { changesMetadata, fieldChanges } from '../audit/audit-changes.js';
 import { AuditService } from '../audit/audit.service.js';
 import { MailService } from '../mail/mail.service.js';
 import { PricingService } from '../pricing/pricing.service.js';
 import { SessionsService } from '../sessions/sessions.service.js';
 import { SettingsService } from '../settings/settings.service.js';
 import { UsersRepository } from '../users/users.repository.js';
-import { toDealerResponse, type DealerListItemResponse, type DealerResponse } from './dealer.response.js';
+import {
+  isNissanRole,
+  NISSAN_ORG_NAMES,
+  NISSAN_ORG_OF_ROLE,
+  toApprovals,
+  toDealerResponse,
+  type DealerListItemResponse,
+  type DealerResponse,
+  type NissanRole,
+} from './dealer.response.js';
 import { findDeliveryRate } from '../pricing/pricing-calculator.js';
-import type { Dealer, DealerStatus, NotificationType } from '../../generated/prisma/client.js';
-import { DealersRepository, type NissanOrganisation } from './dealers.repository.js';
-import { DEALER_TABS, type DealerCountsQuery } from './dealers.schemas.js';
+import type { Dealer, DealerStatus } from '../../generated/prisma/client.js';
+import { nissanDealerHref, notify, toAdmin, toDealer, toStaffAndNissan } from './dealer-notices.js';
+import { DealersRepository, type NissanDecision } from './dealers.repository.js';
+import { DEALER_SECTIONS, DEALER_TABS, type DealerCountsQuery } from './dealers.schemas.js';
 import type {
-  AdminUpdateDealerInput,
   ApproveDealerInput,
   DealerReasonInput,
+  LiftNoteInput,
   ListDealersQuery,
   RegisterDealerInput,
   ResubmitDealerInput,
   StopDealerPurchasingInput,
+  SuspendDealerInput,
   UpdateDealerContactInput,
+  UpdateDealerInput,
 } from './dealers.schemas.js';
 
 const CONFLICT_MESSAGES = {
@@ -35,16 +47,21 @@ const CONFLICT_MESSAGES = {
   nzbn: 'A dealership with this NZBN is already registered.',
 } as const;
 
-const NISSAN_ORGANISATIONS: readonly NissanOrganisation[] = ['NISSAN_FINANCIAL_SERVICES', 'NISSAN_NZ'];
+const NISSAN_ROLES: readonly NissanRole[] = ['NISSAN_FINANCIAL_SERVICES', 'NISSAN_NZ'];
 
-const ORGANISATION_NAMES: Record<NissanOrganisation, string> = {
-  NISSAN_FINANCIAL_SERVICES: 'Nissan Financial Services',
-  NISSAN_NZ: 'Nissan New Zealand',
+const ROLE_NAMES: Record<NissanRole, string> = {
+  NISSAN_FINANCIAL_SERVICES: NISSAN_ORG_NAMES.NFS,
+  NISSAN_NZ: NISSAN_ORG_NAMES.NNZ,
 };
 
-/** Where a Nissan reviewer opens a dealership from a notification. */
-const nissanDealerLink = (dealerId: string) => `/nissan/dealers/${dealerId}`;
+const otherRole = (role: NissanRole): NissanRole =>
+  role === 'NISSAN_FINANCIAL_SERVICES' ? 'NISSAN_NZ' : 'NISSAN_FINANCIAL_SERVICES';
 
+/**
+ * Dealerships. Nissan Financial Services and Nissan New Zealand manage them, from approval to
+ * suspension; AutoHub administrators and auditors read them. Every decision locks the dealer row
+ * first, so two Nissan users acting at the same moment are applied one after the other.
+ */
 @Injectable()
 export class DealersService {
   constructor(
@@ -127,27 +144,15 @@ export class DealersService {
             'To activate your portal login, open the AutoHub portal, choose "Forgot password", and verify your email with the 6-digit code to set your password.\n',
         });
 
-        for (const recipient of [currentSettings.email.nissanFinancialServices, currentSettings.email.nissanNz]) {
-          await this.mail.enqueue(tx, {
-            to: recipient.email,
-            subject: `Dealer awaiting approval: ${dealer.legalName}`,
-            text:
-              `Hello ${recipient.name},\n\n` +
-              'A dealership has registered for the Nissan Used Import Programme and is awaiting your approval.\n\n' +
-              `Legal / trading name: ${dealer.legalName}\n` +
-              `Dealer code: ${dealer.dealerCode}\n` +
-              `Branch: ${dealer.location}, ${dealer.region}\n` +
-              `Contact person: ${dealer.primaryContactName}\n` +
-              `Contact email: ${dealer.primaryContactEmail}\n\n` +
-              'Sign in to the portal to review and approve it. Both Nissan Financial Services and Nissan New Zealand must approve it before it can buy.\n',
-          });
-        }
-
-        await this.notifyReviewers(tx, {
-          title: 'New dealer registration',
-          description: `${dealer.legalName} (${dealer.location}) is waiting for approval.`,
-          dealerId: dealer.id,
-        });
+        await this.emailNissanAwaitingApproval(tx, dealer, 'registered');
+        await notify(
+          tx,
+          toStaffAndNissan(dealer, {
+            type: 'DEALER_APPLICATION',
+            title: 'New dealer registration',
+            description: `${dealer.legalName} (${dealer.location}) is waiting for approval.`,
+          }),
+        );
 
         return dealer;
       });
@@ -160,17 +165,24 @@ export class DealersService {
     }
   }
 
+  /** The signed-in dealer's dealership. `purchasing` is that user's own Buy Now state. */
   async me(): Promise<DealerResponse> {
+    const principal = this.requirePrincipal();
     const dealerId = this.requireDealerId();
-    const dealer = await this.db.asCurrentUser((tx) => this.dealers.findById(tx, dealerId));
-    if (!dealer) throw new NotFoundException('Dealership not found');
-    return toDealerResponse(dealer);
+    const found = await this.db.asCurrentUser(async (tx) => {
+      const dealer = await this.dealers.findById(tx, dealerId);
+      const restricted = dealer ? (await this.dealers.findRestriction(tx, dealerId, principal.email)) !== null : false;
+      return dealer ? { dealer, restricted } : null;
+    });
+    if (!found) throw new NotFoundException('Dealership not found');
+    return toDealerResponse(found.dealer, { userRestricted: found.restricted });
   }
 
   /** Dealers with their purchase count. Numbered pages (`page`) come in the frontend's order. */
   list(query: ListDealersQuery): Promise<Page<DealerListItemResponse>> {
+    const nissanRole = this.nissanRoleForApprovalFilter(query.approval);
     return this.db.asCurrentUser(async (tx) => {
-      const found = await this.dealers.list(tx, query);
+      const found = await this.dealers.list(tx, query, nissanRole);
       const shown = found.total !== undefined ? found.rows : found.rows.slice(0, query.limit);
       const counts = await this.dealers.purchaseCounts(
         tx,
@@ -186,26 +198,36 @@ export class DealersService {
   }
 
   /**
-   * Tab counts over the search / period filters, plus the toolbar shortcuts over all dealers:
-   * applications awaiting review and approved dealers whose Component C setup is incomplete
-   * (no compliance centre, or no delivery rate for their centre and town).
+   * Tab and section counts over the search / period filters, plus shortcuts over all dealers:
+   * applications awaiting review, approved dealers whose purchases are stopped, approved dealers
+   * whose Component C setup is incomplete (no compliance centre, or no delivery rate for their
+   * centre and town) and, for Nissan staff, applications awaiting their own organisation.
    */
   counts(query: DealerCountsQuery) {
+    const principal = this.requirePrincipal();
     return this.db.asCurrentUser(async (tx) => {
       const byStatus = await this.dealers.countByStatus(tx, query);
-      const tab = (statuses: readonly DealerStatus[]) => statuses.reduce((sum, s) => sum + (byStatus.get(s) ?? 0), 0);
+      const sum = (statuses: readonly DealerStatus[]) => statuses.reduce((total, s) => total + (byStatus.get(s) ?? 0), 0);
       const byTab = {
-        PENDING: tab(DEALER_TABS.PENDING),
-        RETURNED: tab(DEALER_TABS.RETURNED),
-        APPROVED: tab(DEALER_TABS.APPROVED),
-        REJECTED: tab(DEALER_TABS.REJECTED),
+        PENDING: sum(DEALER_TABS.PENDING),
+        RETURNED: sum(DEALER_TABS.RETURNED),
+        APPROVED: sum(DEALER_TABS.APPROVED),
+        REJECTED: sum(DEALER_TABS.REJECTED),
       };
+      const byStatusCounts = Object.fromEntries(
+        (['PENDING_APPROVAL', 'RETURNED_FOR_INFO', 'APPROVED', 'SUSPENDED', 'REJECTED'] as const).map((s) => [s, sum([s])]),
+      ) as Record<DealerStatus, number>;
+      const bySection = { requests: sum(DEALER_SECTIONS.requests), lists: sum(DEALER_SECTIONS.lists) };
+      const restricted = await this.dealers.count(tx, { ...query, restricted: true });
+      const awaitingMe = isNissanRole(principal.role)
+        ? await this.dealers.count(tx, { ...query, approval: 'awaiting-me' }, principal.role)
+        : null;
       const awaitingReview = (await this.dealers.countByStatus(tx, {})).get('PENDING_APPROVAL') ?? 0;
       const snapshot = await this.settings.getSnapshot(tx);
       const setupIssues = (await this.dealers.approvedSetup(tx)).filter(
         (d) => !d.complianceCentreId || !findDeliveryRate(snapshot.componentC, d.complianceCentreId, d.location),
       ).length;
-      return { byTab, awaitingReview, setupIssues };
+      return { byTab, byStatus: byStatusCounts, bySection, restricted, awaitingMe, awaitingReview, setupIssues };
     });
   }
 
@@ -216,47 +238,73 @@ export class DealersService {
   }
 
   /**
-   * One Nissan organisation approves. The dealership becomes APPROVED, and the dealer is told, once
-   * the other organisation has approved too. The row is locked first, so two approvals given at the
-   * same moment still complete it.
+   * One Nissan organisation approves, through its own endpoint (`organisation` is the route's, and
+   * the route's permission already matched the caller's role). The dealership becomes APPROVED, and
+   * the dealer is told, once the other organisation has approved too. The row is locked first, so
+   * of two approvals given at the same moment exactly one completes it (and sends the email).
    */
-  async approve(id: string, input: ApproveDealerInput): Promise<DealerResponse> {
+  async approve(id: string, organisation: NissanRole, input: ApproveDealerInput): Promise<DealerResponse> {
     const principal = this.requirePrincipal();
-    const organisation = this.requireNissanOrganisation(principal);
+    if (principal.role !== organisation) {
+      throw new ForbiddenException(`Only ${ROLE_NAMES[organisation]} staff can give this approval.`);
+    }
+    const org = NISSAN_ORG_OF_ROLE[organisation];
     const updated = await this.db.asCurrentUser(async (tx) => {
       const existing = await this.lockDealer(tx, id);
       if (existing.status !== 'PENDING_APPROVAL') {
-        throw new BadRequestException('Only an application awaiting approval can be approved');
+        throw new ConflictException('This dealer is not awaiting approval.');
       }
       const ownApproval = organisation === 'NISSAN_FINANCIAL_SERVICES' ? existing.nfsApprovedAt : existing.nnzApprovedAt;
       if (ownApproval) {
-        throw new ConflictException(`${ORGANISATION_NAMES[organisation]} has already approved this dealership`);
+        throw new ConflictException(`${ROLE_NAMES[organisation]} has already approved this dealer.`);
       }
 
       const currentSettings = await this.settings.getSnapshot(tx);
-      if (input.complianceCentreId) {
+      if (input?.complianceCentreId) {
         const centre = currentSettings.componentC.complianceCentres.find((c) => c.id === input.complianceCentreId);
         if (!centre) throw new BadRequestException('Unknown compliance centre');
       }
 
-      const other = organisation === 'NISSAN_FINANCIAL_SERVICES' ? 'NISSAN_NZ' : 'NISSAN_FINANCIAL_SERVICES';
+      const other = otherRole(organisation);
       const otherApproved = (other === 'NISSAN_FINANCIAL_SERVICES' ? existing.nfsApprovedAt : existing.nnzApprovedAt) !== null;
       const approved = await this.dealers.recordApproval(tx, id, {
         organisation,
         at: new Date(),
         userId: principal.userId,
         name: await this.actorName(tx, principal),
-        complianceCentreId: input.complianceCentreId,
+        complianceCentreId: input?.complianceCentreId,
         completes: otherApproved,
       });
+      const before = toApprovals(existing);
+      const after = toApprovals(approved);
+      const approvalTrail = {
+        NFS: after.NFS ? after.NFS.byName : null,
+        NNZ: after.NNZ ? after.NNZ.byName : null,
+      };
 
       if (!otherApproved) {
         await this.audit.record(tx, {
           action: AuditAction.DealerApprovalRecorded,
           outcome: 'SUCCESS',
           target: { type: 'dealer', id },
-          metadata: { organisation, awaiting: other, complianceCentreId: approved.complianceCentreId },
+          metadata: {
+            organisation,
+            org,
+            awaiting: NISSAN_ORG_OF_ROLE[other],
+            before: { waitingOn: before.waitingOn },
+            after: approvalTrail,
+            complianceCentreId: approved.complianceCentreId,
+          },
         });
+        await notify(tx, [
+          {
+            type: 'DEALER_APPROVAL_PROGRESS',
+            title: `${org} approved a dealer`,
+            description: `${existing.legalName}: ${ROLE_NAMES[organisation]} has approved; your approval is needed.`,
+            targetRole: other,
+            linkUrl: nissanDealerHref(approved),
+          },
+        ]);
         return approved;
       }
 
@@ -264,7 +312,13 @@ export class DealersService {
         action: AuditAction.DealerApproved,
         outcome: 'SUCCESS',
         target: { type: 'dealer', id },
-        metadata: { organisation, complianceCentreId: approved.complianceCentreId },
+        metadata: {
+          organisation,
+          org,
+          approvedBy: approved.approvedByName,
+          after: approvalTrail,
+          complianceCentreId: approved.complianceCentreId,
+        },
       });
 
       const centre = currentSettings.componentC.complianceCentres.find((c) => c.id === approved.complianceCentreId);
@@ -279,25 +333,32 @@ export class DealersService {
             (centre ? `Your assigned compliance centre is ${centre.name} (${centre.city}).\n` : ''),
         });
       }
-      await this.notifyDealer(tx, id, {
-        type: 'DEALER_APPROVED',
-        title: 'Dealership approved',
-        description: centre
-          ? `${existing.legalName} can now buy vehicles. Compliance centre: ${centre.city}.`
-          : `${existing.legalName} can now buy vehicles.`,
-        linkUrl: '/dealer/stocks',
-      });
+      await notify(tx, [
+        toDealer(id, {
+          type: 'DEALER_APPROVED',
+          title: 'Dealership approved',
+          description: centre
+            ? `${existing.legalName} can now buy vehicles. Compliance centre: ${centre.city}.`
+            : `${existing.legalName} can now buy vehicles.`,
+          linkUrl: '/dealer/stocks',
+        }),
+        ...toStaffAndNissan(approved, {
+          type: 'DEALER_APPROVED',
+          title: 'Dealer fully approved',
+          description: `${existing.legalName} is approved by Nissan Financial Services and Nissan New Zealand.`,
+        }),
+      ]);
       return approved;
     });
     return toDealerResponse(updated);
   }
 
   async returnForInfo(id: string, input: DealerReasonInput): Promise<DealerResponse> {
-    const organisation = this.requireNissanOrganisation(this.requirePrincipal());
+    const organisation = this.requireNissanRole(this.requirePrincipal());
     const updated = await this.db.asCurrentUser(async (tx) => {
       const existing = await this.lockDealer(tx, id);
       if (existing.status !== 'PENDING_APPROVAL') {
-        throw new BadRequestException('Only an application awaiting approval can be returned for information');
+        throw new ConflictException('This dealer is not awaiting approval.');
       }
 
       const returned = await this.dealers.returnForInfo(tx, id, input.reason, new Date());
@@ -307,10 +368,11 @@ export class DealersService {
         target: { type: 'dealer', id },
         metadata: {
           organisation,
+          org: NISSAN_ORG_OF_ROLE[organisation],
           reason: input.reason,
           clearedApprovals: [
-            ...(existing.nfsApprovedAt ? ['NISSAN_FINANCIAL_SERVICES'] : []),
-            ...(existing.nnzApprovedAt ? ['NISSAN_NZ'] : []),
+            ...(existing.nfsApprovedAt ? ['NFS'] : []),
+            ...(existing.nnzApprovedAt ? ['NNZ'] : []),
           ],
         },
       });
@@ -321,27 +383,29 @@ export class DealersService {
           subject: 'Action required: your dealership application',
           text:
             `Hello ${existing.primaryContactName || 'Dealer Team'},\n\n` +
-            `${ORGANISATION_NAMES[organisation]} needs more information before approving ${existing.legalName}:\n\n${input.reason}\n\n` +
+            `${ROLE_NAMES[organisation]} needs more information before approving ${existing.legalName}:\n\n${input.reason}\n\n` +
             'Sign in to the portal to update and resubmit your application.\n',
         });
       }
-      await this.notifyDealer(tx, id, {
-        type: 'DEALER_RETURNED',
-        title: 'Application needs more information',
-        description: input.reason,
-        linkUrl: '/dealer/profile',
-      });
+      await notify(tx, [
+        toDealer(id, {
+          type: 'DEALER_RETURNED',
+          title: 'Application needs more information',
+          description: input.reason,
+          linkUrl: '/dealer/profile',
+        }),
+      ]);
       return returned;
     });
     return toDealerResponse(updated);
   }
 
   async reject(id: string, input: DealerReasonInput): Promise<DealerResponse> {
-    const organisation = this.requireNissanOrganisation(this.requirePrincipal());
+    const organisation = this.requireNissanRole(this.requirePrincipal());
     const updated = await this.db.asCurrentUser(async (tx) => {
       const existing = await this.lockDealer(tx, id);
       if (existing.status !== 'PENDING_APPROVAL' && existing.status !== 'RETURNED_FOR_INFO') {
-        throw new BadRequestException('Only pending or returned applications can be rejected');
+        throw new ConflictException('Only an application awaiting approval or returned for information can be rejected.');
       }
 
       const rejected = await this.dealers.reject(tx, id, input.reason);
@@ -349,7 +413,7 @@ export class DealersService {
         action: AuditAction.DealerRejected,
         outcome: 'SUCCESS',
         target: { type: 'dealer', id },
-        metadata: { organisation, reason: input.reason },
+        metadata: { organisation, org: NISSAN_ORG_OF_ROLE[organisation], reason: input.reason },
       });
 
       if (existing.primaryContactEmail) {
@@ -358,45 +422,41 @@ export class DealersService {
           subject: 'Update on your dealership application',
           text:
             `Hello ${existing.primaryContactName || 'Dealer Team'},\n\n` +
-            `Your application for ${existing.legalName} was not approved by ${ORGANISATION_NAMES[organisation]}.\n\nReason: ${input.reason}\n`,
+            `Your application for ${existing.legalName} was not approved by ${ROLE_NAMES[organisation]}.\n\nReason: ${input.reason}\n`,
         });
       }
-      await this.notifyDealer(tx, id, {
-        type: 'DEALER_REJECTED',
-        title: 'Application declined',
-        description: input.reason,
-        linkUrl: '/dealer/profile',
-      });
+      await notify(tx, [
+        toDealer(id, {
+          type: 'DEALER_REJECTED',
+          title: 'Application declined',
+          description: input.reason,
+          linkUrl: '/dealer/profile',
+        }),
+      ]);
       return rejected;
     });
     return toDealerResponse(updated);
   }
 
-  /** Nissan stops an approved dealership from buying. It can still sign in and browse. */
+  /** Nissan stops (restricts) an approved dealership from buying. Its users can still sign in and browse. */
   async stopPurchasing(id: string, input: StopDealerPurchasingInput): Promise<DealerResponse> {
     const principal = this.requirePrincipal();
-    const organisation = this.requireNissanOrganisation(principal);
+    const organisation = this.requireNissanRole(principal);
     const updated = await this.db.asCurrentUser(async (tx) => {
       const existing = await this.lockDealer(tx, id);
       if (existing.status !== 'APPROVED') {
-        throw new BadRequestException('Only an approved dealership can be stopped from purchasing');
+        throw new ConflictException('Only an approved dealer can be restricted.');
       }
       if (existing.purchasingStoppedAt) {
-        throw new ConflictException('Purchases are already stopped for this dealership');
+        throw new ConflictException('This dealer is already restricted.');
       }
 
-      const reason = input.reason ?? null;
-      const stopped = await this.dealers.stopPurchasing(tx, id, {
-        at: new Date(),
-        userId: principal.userId,
-        name: await this.actorName(tx, principal),
-        reason,
-      });
+      const stopped = await this.dealers.stopPurchasing(tx, id, await this.decision(tx, principal, organisation, input.reason));
       await this.audit.record(tx, {
         action: AuditAction.DealerPurchasingStopped,
         outcome: 'SUCCESS',
         target: { type: 'dealer', id },
-        metadata: { organisation, reason },
+        metadata: { organisation, org: NISSAN_ORG_OF_ROLE[organisation], reason: input.reason },
       });
 
       if (existing.primaryContactEmail) {
@@ -405,30 +465,38 @@ export class DealersService {
           subject: 'Purchases stopped for your dealership',
           text:
             `Hello ${existing.primaryContactName || 'Dealer Team'},\n\n` +
-            `${ORGANISATION_NAMES[organisation]} has stopped ${existing.legalName} from making further purchases in the ` +
+            `${ROLE_NAMES[organisation]} has stopped ${existing.legalName} from making further purchases in the ` +
             'Nissan Used Import Programme. You can still sign in and view stock and your existing orders, but Buy Now is not available.\n' +
-            (reason ? `\nReason: ${reason}\n` : '') +
+            `\nReason: ${input.reason}\n` +
             '\nPlease contact Nissan New Zealand or Nissan Financial Services for more information.\n',
         });
       }
-      await this.notifyDealer(tx, id, {
-        type: 'DEALER_PURCHASING_STOPPED',
-        title: 'Purchases stopped',
-        description: reason ?? 'Nissan has stopped purchases for your dealership.',
-        linkUrl: '/dealer/profile',
-      });
+      await notify(tx, [
+        toDealer(id, {
+          type: 'DEALER_PURCHASING_STOPPED',
+          title: 'Purchases stopped',
+          description: input.reason,
+          linkUrl: '/dealer/profile',
+        }),
+        ...toStaffAndNissan(stopped, {
+          type: 'DEALER_PURCHASING_STOPPED',
+          title: 'Dealer restricted',
+          description: `${NISSAN_ORG_OF_ROLE[organisation]} stopped purchases for ${existing.legalName}: ${input.reason}`,
+        }),
+      ]);
       return stopped;
     });
     return toDealerResponse(updated);
   }
 
-  /** Lets a stopped dealership buy again. */
-  async resumePurchasing(id: string): Promise<DealerResponse> {
-    const organisation = this.requireNissanOrganisation(this.requirePrincipal());
+  /** Lets a stopped dealership buy again. Users restricted one by one stay restricted. */
+  async resumePurchasing(id: string, input: LiftNoteInput): Promise<DealerResponse> {
+    const organisation = this.requireNissanRole(this.requirePrincipal());
+    const note = input?.note ?? null;
     const updated = await this.db.asCurrentUser(async (tx) => {
       const existing = await this.lockDealer(tx, id);
       if (!existing.purchasingStoppedAt) {
-        throw new ConflictException('Purchases are not stopped for this dealership');
+        throw new ConflictException('This dealer is not restricted.');
       }
 
       const resumed = await this.dealers.resumePurchasing(tx, id);
@@ -436,7 +504,19 @@ export class DealersService {
         action: AuditAction.DealerPurchasingResumed,
         outcome: 'SUCCESS',
         target: { type: 'dealer', id },
-        metadata: { organisation, stoppedAt: existing.purchasingStoppedAt.toISOString() },
+        metadata: {
+          organisation,
+          org: NISSAN_ORG_OF_ROLE[organisation],
+          note,
+          before: {
+            at: existing.purchasingStoppedAt.toISOString(),
+            byName: existing.purchasingStoppedByName,
+            org: existing.purchasingStoppedByRole && isNissanRole(existing.purchasingStoppedByRole)
+              ? NISSAN_ORG_OF_ROLE[existing.purchasingStoppedByRole]
+              : null,
+            reason: existing.purchasingStopReason,
+          },
+        },
       });
 
       if (existing.primaryContactEmail) {
@@ -445,52 +525,74 @@ export class DealersService {
           subject: 'Purchases resumed for your dealership',
           text:
             `Hello ${existing.primaryContactName || 'Dealer Team'},\n\n` +
-            `${ORGANISATION_NAMES[organisation]} has allowed ${existing.legalName} to make purchases again. Buy Now is available in the portal.\n`,
+            `${ROLE_NAMES[organisation]} has allowed ${existing.legalName} to make purchases again. Buy Now is available in the portal.\n`,
         });
       }
-      await this.notifyDealer(tx, id, {
-        type: 'DEALER_PURCHASING_RESUMED',
-        title: 'Purchases resumed',
-        description: `${existing.legalName} can buy vehicles again.`,
-        linkUrl: '/dealer/stocks',
-      });
+      await notify(tx, [
+        toDealer(id, {
+          type: 'DEALER_PURCHASING_RESUMED',
+          title: 'Purchases resumed',
+          description: `${existing.legalName} can buy vehicles again.`,
+          linkUrl: '/dealer/stocks',
+        }),
+        toAdmin(id, {
+          type: 'DEALER_PURCHASING_RESUMED',
+          title: 'Dealer restriction lifted',
+          description: `${NISSAN_ORG_OF_ROLE[organisation]} lifted the restriction on ${existing.legalName}.`,
+        }),
+      ]);
       return resumed;
     });
     return toDealerResponse(updated);
   }
 
-  async adminUpdate(id: string, input: AdminUpdateDealerInput): Promise<DealerResponse> {
+  /** Nissan suspends an approved dealership: every user of it is signed out and cannot sign in. */
+  async suspend(id: string, input: SuspendDealerInput): Promise<DealerResponse> {
+    const principal = this.requirePrincipal();
+    const organisation = this.requireNissanRole(principal);
     const result = await this.db.asCurrentUser(async (tx) => {
-      const existing = await this.dealers.findById(tx, id);
-      if (!existing) throw new NotFoundException('Dealer not found');
-      if (existing.status === 'REJECTED') {
-        throw new BadRequestException('Rejected dealerships cannot be modified');
-      }
-      if (input.status !== undefined && existing.status !== 'APPROVED' && existing.status !== 'SUSPENDED') {
-        throw new BadRequestException('Pending applications must be reviewed through approve, return, or reject');
-      }
-      if (input.complianceCentreId) {
-        const currentSettings = await this.settings.getSnapshot(tx);
-        const centre = currentSettings.componentC.complianceCentres.find((c) => c.id === input.complianceCentreId);
-        if (!centre) throw new BadRequestException('Unknown compliance centre');
+      const existing = await this.lockDealer(tx, id);
+      if (existing.status !== 'APPROVED') {
+        throw new ConflictException('Only an approved dealer can be suspended.');
       }
 
-      const updated = await this.dealers.adminUpdate(tx, id, input);
-      const updatedFields = Object.entries(input)
-        .filter(([, value]) => value !== undefined)
-        .map(([key]) => key);
+      const suspended = await this.dealers.suspend(tx, id, await this.decision(tx, principal, organisation, input.reason));
       await this.audit.record(tx, {
-        action: AuditAction.DealerUpdated,
+        action: AuditAction.DealerSuspended,
         outcome: 'SUCCESS',
         target: { type: 'dealer', id },
-        metadata: { updatedFields, status: updated.status },
+        metadata: { organisation, org: NISSAN_ORG_OF_ROLE[organisation], reason: input.reason },
       });
 
-      const newlySuspended = existing.status !== 'SUSPENDED' && updated.status === 'SUSPENDED';
-      const userIds = newlySuspended ? await this.users.userIdsForDealer(tx, id) : [];
-      return { updated, userIds };
+      if (existing.primaryContactEmail) {
+        await this.mail.enqueue(tx, {
+          to: existing.primaryContactEmail,
+          subject: 'Your dealership has been suspended',
+          text:
+            `Hello ${existing.primaryContactName || 'Dealer Team'},\n\n` +
+            `${ROLE_NAMES[organisation]} has suspended ${existing.legalName} from the Nissan Used Import Programme. ` +
+            'Portal access is closed until the suspension is lifted.\n' +
+            `\nReason: ${input.reason}\n` +
+            '\nPlease contact Nissan New Zealand or Nissan Financial Services for more information.\n',
+        });
+      }
+      await notify(tx, [
+        toDealer(id, {
+          type: 'DEALER_SUSPENDED',
+          title: 'Dealership suspended',
+          description: input.reason,
+          linkUrl: '/dealer/profile',
+        }),
+        ...toStaffAndNissan(suspended, {
+          type: 'DEALER_SUSPENDED',
+          title: 'Dealer suspended',
+          description: `${NISSAN_ORG_OF_ROLE[organisation]} suspended ${existing.legalName}: ${input.reason}`,
+        }),
+      ]);
+      return { suspended, userIds: await this.users.userIdsForDealer(tx, id) };
     });
 
+    // Sessions are SYSTEM-only (RLS): signed out after the suspension commits.
     if (result.userIds.length > 0) {
       await this.db.asSystem(async (tx) => {
         for (const userId of result.userIds) {
@@ -498,7 +600,94 @@ export class DealersService {
         }
       });
     }
-    return toDealerResponse(result.updated);
+    return toDealerResponse(result.suspended);
+  }
+
+  /** Lifts a suspension: the dealership is APPROVED again (a purchase stop in force stays). */
+  async reinstate(id: string, input: LiftNoteInput): Promise<DealerResponse> {
+    const organisation = this.requireNissanRole(this.requirePrincipal());
+    const note = input?.note ?? null;
+    const updated = await this.db.asCurrentUser(async (tx) => {
+      const existing = await this.lockDealer(tx, id);
+      if (existing.status !== 'SUSPENDED') {
+        throw new ConflictException('This dealer is not suspended.');
+      }
+
+      const reinstated = await this.dealers.reinstate(tx, id);
+      await this.audit.record(tx, {
+        action: AuditAction.DealerReinstated,
+        outcome: 'SUCCESS',
+        target: { type: 'dealer', id },
+        metadata: {
+          organisation,
+          org: NISSAN_ORG_OF_ROLE[organisation],
+          note,
+          before: {
+            at: existing.suspendedAt?.toISOString() ?? null,
+            byName: existing.suspendedByName,
+            reason: existing.suspensionReason,
+          },
+        },
+      });
+
+      if (existing.primaryContactEmail) {
+        await this.mail.enqueue(tx, {
+          to: existing.primaryContactEmail,
+          subject: 'Your dealership has been reinstated',
+          text:
+            `Hello ${existing.primaryContactName || 'Dealer Team'},\n\n` +
+            `${ROLE_NAMES[organisation]} has lifted the suspension of ${existing.legalName}. You can sign in to the portal again.\n`,
+        });
+      }
+      await notify(tx, [
+        toDealer(id, {
+          type: 'DEALER_REINSTATED',
+          title: 'Dealership reinstated',
+          description: `${existing.legalName} can use the portal again.`,
+          linkUrl: '/dealer/stocks',
+        }),
+        ...toStaffAndNissan(reinstated, {
+          type: 'DEALER_REINSTATED',
+          title: 'Dealer reinstated',
+          description: `${NISSAN_ORG_OF_ROLE[organisation]} lifted the suspension of ${existing.legalName}.`,
+        }),
+      ]);
+      return reinstated;
+    });
+    return toDealerResponse(updated);
+  }
+
+  /** Nissan edits a dealership's details or compliance centre. */
+  async update(id: string, input: UpdateDealerInput): Promise<DealerResponse> {
+    const updated = await this.db.asCurrentUser(async (tx) => {
+      const existing = await this.lockDealer(tx, id);
+      if (existing.status === 'REJECTED') {
+        throw new ConflictException('A rejected dealer cannot be changed.');
+      }
+      if (input.complianceCentreId) {
+        const currentSettings = await this.settings.getSnapshot(tx);
+        const centre = currentSettings.componentC.complianceCentres.find((c) => c.id === input.complianceCentreId);
+        if (!centre) throw new BadRequestException('Unknown compliance centre');
+      }
+
+      const saved = await this.dealers.update(tx, id, input);
+      const updatedFields = Object.entries(input)
+        .filter(([, value]) => value !== undefined)
+        .map(([key]) => key);
+      const principal = this.requirePrincipal();
+      await this.audit.record(tx, {
+        action: AuditAction.DealerUpdated,
+        outcome: 'SUCCESS',
+        target: { type: 'dealer', id },
+        metadata: {
+          updatedFields,
+          ...(isNissanRole(principal.role) ? { org: NISSAN_ORG_OF_ROLE[principal.role] } : {}),
+          ...changesMetadata(fieldChanges(existing, saved, updatedFields)),
+        },
+      });
+      return saved;
+    });
+    return toDealerResponse(updated);
   }
 
   async resubmit(input: ResubmitDealerInput): Promise<DealerResponse> {
@@ -517,16 +706,20 @@ export class DealersService {
         target: { type: 'dealer', id: dealerId },
         metadata: { note: input.note },
       });
+      await this.emailNissanAwaitingApproval(tx, resubmitted, 'resubmitted');
       return resubmitted;
     });
 
     // A dealer may not insert notifications (RLS): the reviewers are told in SYSTEM scope.
     await this.db.asSystem((tx) =>
-      this.notifyReviewers(tx, {
-        title: 'Application resubmitted',
-        description: `${updated.legalName}: ${input.note}`,
-        dealerId,
-      }),
+      notify(
+        tx,
+        toStaffAndNissan(updated, {
+          type: 'DEALER_APPLICATION',
+          title: 'Application resubmitted',
+          description: `${updated.legalName}: ${input.note}`,
+        }),
+      ),
     );
 
     return toDealerResponse(updated);
@@ -545,41 +738,34 @@ export class DealersService {
         action: AuditAction.DealerContactUpdated,
         outcome: 'SUCCESS',
         target: { type: 'dealer', id: dealerId },
+        metadata: changesMetadata(fieldChanges(existing, saved, Object.keys(input))),
       });
       return saved;
     });
     return toDealerResponse(updated);
   }
 
-  /** Tells both Nissan organisations, and AutoHub administrators, about an application. */
-  private async notifyReviewers(
-    tx: Tx,
-    data: { readonly title: string; readonly description: string; readonly dealerId: string },
-  ): Promise<void> {
-    for (const targetRole of NISSAN_ORGANISATIONS) {
-      await tx.notification.create({
-        data: { id: randomUUID(), type: 'DEALER_APPLICATION', ...data, targetRole, linkUrl: nissanDealerLink(data.dealerId) },
+  /** "Dealer awaiting approval" to both Nissan organisations' approval inboxes. */
+  private async emailNissanAwaitingApproval(tx: Tx, dealer: Dealer, event: 'registered' | 'resubmitted'): Promise<void> {
+    const currentSettings = await this.settings.getSnapshot(tx);
+    for (const recipient of [currentSettings.email.nissanFinancialServices, currentSettings.email.nissanNz]) {
+      await this.mail.enqueue(tx, {
+        to: recipient.email,
+        subject: `Dealer awaiting approval: ${dealer.legalName}`,
+        text:
+          `Hello ${recipient.name},\n\n` +
+          (event === 'registered'
+            ? 'A dealership has registered for the Nissan Used Import Programme and is awaiting your approval.\n\n'
+            : 'A dealership has resubmitted its application with the information requested and is awaiting your approval.\n\n') +
+          `Legal / trading name: ${dealer.legalName}\n` +
+          `Dealer code: ${dealer.dealerCode}\n` +
+          `Branch: ${dealer.location}, ${dealer.region}\n` +
+          `Contact person: ${dealer.primaryContactName}\n` +
+          `Contact email: ${dealer.primaryContactEmail}\n\n` +
+          `Review it in the portal: ${nissanDealerHref(dealer)}\n` +
+          'Both Nissan Financial Services and Nissan New Zealand must approve it before it can buy.\n',
       });
     }
-    await tx.notification.create({
-      data: {
-        id: randomUUID(),
-        type: 'DEALER_APPLICATION',
-        ...data,
-        targetRole: 'AUTOHUB_ADMIN',
-        linkUrl: `/admin/dealers/${data.dealerId}`,
-      },
-    });
-  }
-
-  private async notifyDealer(
-    tx: Tx,
-    dealerId: string,
-    data: { readonly type: NotificationType; readonly title: string; readonly description: string; readonly linkUrl: string },
-  ): Promise<void> {
-    // createMany: no RETURNING, which RLS would check against the SELECT policy (Nissan staff cannot
-    // read a dealer's notifications).
-    await tx.notification.createMany({ data: [{ id: randomUUID(), ...data, targetRole: 'DEALER', dealerId }] });
   }
 
   private async lockDealer(tx: Tx, id: string): Promise<Dealer> {
@@ -588,15 +774,27 @@ export class DealersService {
     return dealer;
   }
 
-  /** The name recorded against a review decision. */
+  private async decision(tx: Tx, principal: Principal, role: NissanRole, reason: string): Promise<NissanDecision> {
+    return { at: new Date(), userId: principal.userId, name: await this.actorName(tx, principal), role, reason };
+  }
+
+  /** The name recorded against a decision. */
   private async actorName(tx: Tx, principal: Principal): Promise<string> {
     return (await this.users.findById(tx, principal.userId))?.fullName ?? principal.email;
   }
 
-  private requireNissanOrganisation(principal: Principal): NissanOrganisation {
-    const organisation = NISSAN_ORGANISATIONS.find((role) => role === principal.role);
-    if (!organisation) throw new ForbiddenException('Only Nissan staff review dealerships');
-    return organisation;
+  private requireNissanRole(principal: Principal): NissanRole {
+    const role = NISSAN_ROLES.find((r) => r === principal.role);
+    if (!role) throw new ForbiddenException('Only Nissan Financial Services or Nissan New Zealand staff can do this.');
+    return role;
+  }
+
+  /** The caller's organisation, when the list filters by it; the filter is for Nissan staff only. */
+  private nissanRoleForApprovalFilter(approval: ListDealersQuery['approval']): NissanRole | undefined {
+    if (!approval) return undefined;
+    const role = this.requirePrincipal().role;
+    if (!isNissanRole(role)) throw new BadRequestException('Only Nissan staff can filter by their own approval');
+    return role;
   }
 
   private requirePrincipal() {

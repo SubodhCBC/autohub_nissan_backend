@@ -37,6 +37,20 @@ describe('OpenAPI document (e2e)', () => {
     expect(response('/api/v1/users/me', 'get', '200')).toBeDefined();
     expect(response('/api/v1/search', 'get', '200')).toBeDefined();
     expect(response('/api/v1/vehicles/photo-uploads', 'post', '201')).toBeDefined();
+
+    const summary = response('/api/v1/dashboard/summary', 'get', '200') as {
+      properties: Record<string, unknown>;
+      required: string[];
+    };
+    expect(summary.required).toContain('members');
+    expect(summary.properties['members']).toMatchObject({
+      type: 'object',
+      required: ['total', 'active', 'restricted', 'suspended'],
+      additionalProperties: false,
+    });
+    expect(summary.properties['members']).toEqual(
+      expect.objectContaining({ additionalProperties: (summary.properties['inventory'] as { additionalProperties: unknown }).additionalProperties }),
+    );
   });
 
   it('documents the request bodies and the shared error shape on every route', () => {

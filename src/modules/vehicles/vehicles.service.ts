@@ -6,6 +6,7 @@ import { DatabaseService, type Tx } from '../../database/database.service.js';
 import { isUniqueViolation } from '../../database/prisma-errors.js';
 import type { ComplianceCentreId } from '../../generated/prisma/enums.js';
 import { AuditAction } from '../audit/audit-actions.js';
+import { changesMetadata, fieldChanges } from '../audit/audit-changes.js';
 import { AuditService } from '../audit/audit.service.js';
 import { PricingService } from '../pricing/pricing.service.js';
 import type { ChargeLine } from '../pricing/pricing.types.js';
@@ -35,6 +36,8 @@ import type {
 const IMAGE_URL_TTL_SECONDS = 300;
 /** Roles that may read a vehicle's internal memo (Autohub staff; never dealers or Heiwa Auto). */
 const MEMO_ROLES = new Set(['AUTOHUB_ADMIN', 'READONLY_AUDITOR']);
+/** Update fields that are lists of related rows, not values on the vehicle row: left out of audit changes. */
+const VEHICLE_LIST_FIELDS = new Set(['images', 'vehicleCharges', 'supportingDocuments']);
 
 @Injectable()
 export class VehiclesService {
@@ -348,7 +351,18 @@ export class VehiclesService {
           action: AuditAction.VehicleUpdated,
           outcome: 'SUCCESS',
           target: { type: 'vehicle', id },
-          metadata: { stockId: saved.stockId, updatedFields },
+          metadata: {
+            stockId: saved.stockId,
+            updatedFields,
+            // Images, charges and documents are lists of their own; updatedFields names them.
+            ...changesMetadata(
+              fieldChanges(
+                existing,
+                saved,
+                updatedFields.filter((f) => !VEHICLE_LIST_FIELDS.has(f)),
+              ),
+            ),
+          },
         });
         return { updated: saved, currentSettings: snapshot };
       });

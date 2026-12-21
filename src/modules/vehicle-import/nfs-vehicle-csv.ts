@@ -1,6 +1,8 @@
 import { CsvSyntaxError, parseCsv } from '../../common/csv/csv-parse.js';
 import { compactChassisKey, MAX_VEHICLE_IMAGES } from '../vehicles/chassis-key.js';
-import { parseAuctionGrade } from '../vehicles/nps-fields.js';
+import { BODY_TYPES, parseAuctionGrade } from '../vehicles/nps-fields.js';
+
+export { BODY_TYPES } from '../vehicles/nps-fields.js';
 
 // Vehicle data file (CSV) that NFS Japan places on the shared drive, as set out in
 // "Nissan NZ Used Import Programme: Vehicle Data and Photo File Specification" v1.0 (sections 2, 4, 5).
@@ -42,7 +44,6 @@ export const MIN_PHOTOS_PER_VEHICLE = 1;
 export const MAX_PHOTOS_PER_VEHICLE = MAX_VEHICLE_IMAGES;
 export const MAX_CONDITION_SUMMARY_LENGTH = 500;
 
-export const BODY_TYPES = ['Hatchback', 'Sedan', 'SUV', 'Wagon', 'MPV', 'Van', 'Ute', 'Kei'] as const;
 export const JAPAN_LOCATIONS = ['Yokohama', 'Kobe', 'Nagoya', 'Osaka'] as const;
 export const TRANSMISSIONS = ['Automatic', 'Manual'] as const;
 export const FUEL_TYPES = ['Petrol', 'Diesel', 'Hybrid', 'Plug-in Hybrid', 'Electric'] as const;

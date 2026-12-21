@@ -1,6 +1,20 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { AnyAuthenticatedUser, RequirePermissions } from '../authorization/access.decorators.js';
+import {
+  AnyAuthenticatedUser,
+  RequirePermissions,
+} from '../authorization/access.decorators.js';
 import { Permission } from '../authorization/permissions.js';
 import {
   createUserSchema,
@@ -9,13 +23,21 @@ import {
   updateUserSchema,
   updateUserStatusSchema,
   userIdParamSchema,
+  userRoleCountsQuerySchema,
   type CreateUserInput,
   type UpdateUserInput,
   type UpdateUserStatusInput,
+  type UserRoleCountsQuery,
 } from './users.schemas.js';
 import { UsersService } from './users.service.js';
 import { ApiCreated, ApiOk } from '../../common/openapi/api-responses.js';
-import { currentUserResponseSchema, pageOf, userResponseSchema } from '../../common/openapi/response-schemas.js';
+import {
+  currentUserResponseSchema,
+  pageOf,
+  userDetailResponseSchema,
+  userResponseSchema,
+  userRoleCountsResponseSchema,
+} from '../../common/openapi/response-schemas.js';
 
 @ApiTags('users')
 @ApiBearerAuth()
@@ -35,6 +57,23 @@ export class UsersController {
   @ApiOk(pageOf(userResponseSchema))
   list(@Query({ schema: listUsersQuerySchema }) query: ListUsersQuery) {
     return this.users.list(query);
+  }
+
+  /** Every role with its user count, in display order, for the role filter. Declared before `:id`. */
+  @Get('roles')
+  @RequirePermissions(Permission.UsersRead)
+  @ApiOk(userRoleCountsResponseSchema)
+  roles(
+    @Query({ schema: userRoleCountsQuerySchema }) query: UserRoleCountsQuery,
+  ) {
+    return this.users.roleCounts(query);
+  }
+
+  @Get(':id')
+  @RequirePermissions(Permission.UsersRead)
+  @ApiOk(userDetailResponseSchema)
+  findOne(@Param('id', { schema: userIdParamSchema }) id: string) {
+    return this.users.findOne(id);
   }
 
   @Post()
@@ -59,7 +98,9 @@ export class UsersController {
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   @RequirePermissions(Permission.UsersManage)
-  remove(@Param('id', { schema: userIdParamSchema }) id: string): Promise<void> {
+  remove(
+    @Param('id', { schema: userIdParamSchema }) id: string,
+  ): Promise<void> {
     return this.users.remove(id);
   }
 

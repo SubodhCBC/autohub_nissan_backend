@@ -15,24 +15,30 @@ describe('permission matrix', () => {
     expect(hasPermission('HEIWA_AUTO', Permission.AuditRead)).toBe(false);
   });
 
-  it('lets only Nissan staff review dealer applications and stop or resume purchases', () => {
+  it('lets only Nissan staff manage dealerships; AutoHub administrators only read them', () => {
     const rolesWith = (permission: Permission) => Object.values(UserRole).filter((role) => hasPermission(role, permission)).sort();
     const nissan = ['NISSAN_FINANCIAL_SERVICES', 'NISSAN_NZ'];
     expect(rolesWith(Permission.DealerApplicationsReview)).toEqual(nissan);
-    expect(rolesWith(Permission.DealerPurchasingControl)).toEqual(nissan);
+    expect(rolesWith(Permission.DealersManage)).toEqual(nissan);
+    expect(rolesWith(Permission.DealersRestrict)).toEqual(nissan);
+    expect(rolesWith(Permission.DealersApproveNfs)).toEqual(['NISSAN_FINANCIAL_SERVICES']);
+    expect(rolesWith(Permission.DealersApproveNnz)).toEqual(['NISSAN_NZ']);
+    expect(hasPermission('AUTOHUB_ADMIN', Permission.DealersRead)).toBe(true);
   });
 
-  it('keeps Nissan staff to dealer review', () => {
-    for (const role of ['NISSAN_FINANCIAL_SERVICES', 'NISSAN_NZ'] as const) {
-      expect(permissionsOf(role)).toEqual(
-        [
-          Permission.DealersRead,
-          Permission.DealerApplicationsReview,
-          Permission.DealerPurchasingControl,
-          Permission.SettingsRead,
-        ].sort(),
-      );
-    }
+  it('keeps Nissan staff to dealer management and the approval trail', () => {
+    const shared = [
+      Permission.DealersRead,
+      Permission.DealerApplicationsReview,
+      Permission.DealersManage,
+      Permission.DealersRestrict,
+      Permission.AuditReadApprovals,
+      Permission.ReportsExport,
+      Permission.SettingsRead,
+    ];
+    expect(permissionsOf('NISSAN_FINANCIAL_SERVICES')).toEqual([...shared, Permission.DealersApproveNfs].sort());
+    expect(permissionsOf('NISSAN_NZ')).toEqual([...shared, Permission.DealersApproveNnz].sort());
+    expect(hasPermission('NISSAN_NZ', Permission.AuditRead)).toBe(false);
   });
 
   it('lets only AutoHub staff manage platform users and read the audit log', () => {
@@ -46,6 +52,7 @@ describe('permission matrix', () => {
     expect(hasPermission('DEALER', Permission.SettingsManage)).toBe(false);
     expect(hasPermission('DEALER', Permission.AuditRead)).toBe(false);
     expect(hasPermission('DEALER', Permission.DealersRead)).toBe(false);
-    expect(hasPermission('DEALER', Permission.DealerPurchasingControl)).toBe(false);
+    expect(hasPermission('DEALER', Permission.DealersRestrict)).toBe(false);
+    expect(hasPermission('DEALER', Permission.AuditReadApprovals)).toBe(false);
   });
 });

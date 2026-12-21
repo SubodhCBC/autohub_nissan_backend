@@ -25,7 +25,8 @@ export class DashboardService {
     const { summary, files, photoOf } = await this.db.asCurrentUser(async (tx) => {
       const dataset = await this.dashboard.loadDataset(tx);
       const snapshot = await this.settings.getSnapshot(tx);
-      const computed = computeDashboardSummary(dataset, query, new Date(), snapshot.pricing);
+      const members = await this.dashboard.memberCounts(tx);
+      const computed = { ...computeDashboardSummary(dataset, query, new Date(), snapshot.pricing), members };
       const photos = new Map(dataset.vehicles.map((v) => [v.id, v.firstImage?.storedFileId ?? null]));
       const ids = computed.endingSoon.flatMap((v) => photos.get(v.id) ?? []);
       const stored =

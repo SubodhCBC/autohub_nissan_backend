@@ -20,16 +20,36 @@ import {
   VehicleImportIssueScope,
   VehicleStatus,
 } from '../../generated/prisma/enums.js';
-import type { DealerListItemResponse, DealerResponse } from '../../modules/dealers/dealer.response.js';
-import type { ComponentCBreakdown, LandedPriceBreakdown } from '../../modules/pricing/pricing.types.js';
+import type {
+  DealerListItemResponse,
+  DealerResponse,
+  DealerUserRestrictionResponse,
+  DealerUsersResponse,
+} from '../../modules/dealers/dealer.response.js';
+import type {
+  ComponentCBreakdown,
+  LandedPriceBreakdown,
+} from '../../modules/pricing/pricing.types.js';
 import type { PurchaseResponse } from '../../modules/purchases/purchase.response.js';
 import type { GlobalSearchResponse } from '../../modules/search/search.response.js';
-import type { CurrentUserResponse, UserResponse } from '../../modules/users/user.response.js';
+import type {
+  CurrentUserResponse,
+  UserDetailResponse,
+  UserResponse,
+  UserRoleCountsResponse,
+} from '../../modules/users/user.response.js';
 import type { PhotoUploadLogResponse } from '../../modules/vehicles/vehicle-upload-logs.service.js';
 import type { VehicleResponse } from '../../modules/vehicles/vehicle.response.js';
-import type { AuthenticatedSession, LoginCodeResent, LoginResult } from '../../modules/auth/auth.service.js';
+import type {
+  AuthenticatedSession,
+  LoginCodeResent,
+  LoginResult,
+} from '../../modules/auth/auth.service.js';
 import type { FileResponse } from '../../modules/files/files.service.js';
-import type { CompleteUploadItem, UploadUrlResponse } from '../../modules/files/direct-upload.service.js';
+import type {
+  CompleteUploadItem,
+  UploadUrlResponse,
+} from '../../modules/files/direct-upload.service.js';
 import { NFS_VEHICLE_CSV_COLUMNS } from '../../modules/vehicle-import/nfs-vehicle-csv.js';
 import type {
   CheckVehicleFileResponse,
@@ -50,6 +70,7 @@ import type {
 } from '../../modules/settings/settings.response.js';
 import type { SignedUrl } from '../../modules/storage/blob-storage.service.js';
 import type { AuditLogResponse } from '../../modules/audit/audit.service.js';
+import type { ApprovalTrailItemResponse } from '../../modules/audit/approval-trail.service.js';
 import { AUDIT_CATEGORIES } from '../../modules/audit/audit-categories.js';
 import type { DashboardSummaryResponse } from '../../modules/dashboard/dashboard.calculator.js';
 import type {
@@ -73,8 +94,10 @@ type Jsonified<T> = T extends Date
 type Matches<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 
 function schemaMatches<T>() {
-  return <S extends z.ZodType>(schema: S & (Matches<z.output<S>, Jsonified<T>> extends true ? unknown : never)): S =>
-    schema;
+  return <S extends z.ZodType>(
+    schema: S &
+      (Matches<z.output<S>, Jsonified<T>> extends true ? unknown : never),
+  ): S => schema;
 }
 
 // --- building blocks ------------------------------------------------------------
@@ -92,8 +115,16 @@ export const errorResponseSchema = schemaMatches<ErrorResponseBody>()(
   }),
 );
 
-const componentBItem = z.object({ id: z.string(), label: z.string(), amountNZD: money });
-const chargeLine = z.object({ id: z.string(), label: z.string(), amountNZD: money });
+const componentBItem = z.object({
+  id: z.string(),
+  label: z.string(),
+  amountNZD: money,
+});
+const chargeLine = z.object({
+  id: z.string(),
+  label: z.string(),
+  amountNZD: money,
+});
 
 const landedPrice = schemaMatches<LandedPriceBreakdown>()(
   z.object({
@@ -162,7 +193,8 @@ const vehicleDocument = z.object({
 
 /**
  * Dealers get the base fields; AutoHub admins, auditors and Heiwa Auto also get the internal
- * pricing fields (marked optional here); only AutoHub staff get `memo`.
+ * pricing and NFS Japan fields (marked optional here); only AutoHub staff get `memo`, `importFlag`
+ * and `importBatchId`.
  */
 export const vehicleResponseSchema = schemaMatches<VehicleResponse>()(
   z
@@ -182,6 +214,7 @@ export const vehicleResponseSchema = schemaMatches<VehicleResponse>()(
       driveType: z.string().nullable(),
       engineCc: z.number().int().nullable(),
       fuelEconomy: z.string().nullable(),
+      bodyType: z.string().nullable(),
       auctionGrade: z.string().nullable(),
       interiorGrade: z.string().nullable(),
       exteriorGrade: z.string().nullable(),
@@ -206,7 +239,9 @@ export const vehicleResponseSchema = schemaMatches<VehicleResponse>()(
       supportingDocuments: z.array(vehicleDocument),
       vehicleCharges: z.array(chargeLine),
       totalBuyPriceNZD: money,
-      componentCPreview: z.object({ selfCollection: componentC, autohubDelivery: componentC }).nullable(),
+      componentCPreview: z
+        .object({ selfCollection: componentC, autohubDelivery: componentC })
+        .nullable(),
       status: z.enum(VehicleStatus),
       publishedAt: dateTime.nullable(),
       listingExpiresAt: dateTime.nullable(),
@@ -218,13 +253,22 @@ export const vehicleResponseSchema = schemaMatches<VehicleResponse>()(
     .extend({
       carCostJPY: z.number().int().optional(),
       stockReference: z.string().nullable().optional(),
+      yardLocation: z.string().nullable().optional(),
+      nfsReference: z.string().nullable().optional(),
       priceBreakdown: landedPrice.optional(),
       withdrawal: z
-        .object({ automatic: z.boolean(), reason: z.string(), at: dateTime.nullable(), by: z.string().nullable() })
+        .object({
+          automatic: z.boolean(),
+          reason: z.string(),
+          at: dateTime.nullable(),
+          by: z.string().nullable(),
+        })
         .nullable()
         .optional(),
       soldToDealerId: uuid.nullable().optional(),
       memo: z.string().nullable().optional(),
+      importFlag: z.string().nullable().optional(),
+      importBatchId: uuid.nullable().optional(),
     }),
 );
 
@@ -265,47 +309,48 @@ export const vehicleFacetsResponseSchema = z.object({
   japanLocation: facet,
 });
 
-export const photoUploadLogResponseSchema = schemaMatches<PhotoUploadLogResponse>()(
-  z.object({
-    id: uuid,
-    startedAt: dateTime,
-    completedAt: dateTime,
-    uploadedBy: z.string(),
-    uploadedByEmail: z.string(),
-    summary: z.object({
-      zips: z.number().int(),
-      photosUploaded: z.number().int(),
-      attached: z.number().int(),
-      waiting: z.number().int(),
-      noNew: z.number().int(),
-      empty: z.number().int(),
-    }),
-    items: z.array(
-      z.object({
-        fileName: z.string(),
-        chassis: z.string(),
-        result: z.enum(['ATTACHED', 'WAITING', 'NO_NEW', 'EMPTY']),
-        photos: z.number().int(),
-        added: z.number().int(),
-        ignored: z.number().int(),
-        vehicleId: uuid.nullable(),
-        stockId: z.string().nullable(),
-        vehicleLabel: z.string().nullable(),
-        reason: z.string().nullable(),
-        uploadedAt: dateTime.nullable(),
-        images: z.array(
-          z.object({
-            name: z.string(),
-            storedFileId: uuid.nullable(),
-            existing: z.boolean(),
-            status: z.string().nullable(),
-            url: z.string().nullable(),
-          }),
-        ),
+export const photoUploadLogResponseSchema =
+  schemaMatches<PhotoUploadLogResponse>()(
+    z.object({
+      id: uuid,
+      startedAt: dateTime,
+      completedAt: dateTime,
+      uploadedBy: z.string(),
+      uploadedByEmail: z.string(),
+      summary: z.object({
+        zips: z.number().int(),
+        photosUploaded: z.number().int(),
+        attached: z.number().int(),
+        waiting: z.number().int(),
+        noNew: z.number().int(),
+        empty: z.number().int(),
       }),
-    ),
-  }),
-);
+      items: z.array(
+        z.object({
+          fileName: z.string(),
+          chassis: z.string(),
+          result: z.enum(['ATTACHED', 'WAITING', 'NO_NEW', 'EMPTY']),
+          photos: z.number().int(),
+          added: z.number().int(),
+          ignored: z.number().int(),
+          vehicleId: uuid.nullable(),
+          stockId: z.string().nullable(),
+          vehicleLabel: z.string().nullable(),
+          reason: z.string().nullable(),
+          uploadedAt: dateTime.nullable(),
+          images: z.array(
+            z.object({
+              name: z.string(),
+              storedFileId: uuid.nullable(),
+              existing: z.boolean(),
+              status: z.string().nullable(),
+              url: z.string().nullable(),
+            }),
+          ),
+        }),
+      ),
+    }),
+  );
 
 // --- purchases --------------------------------------------------------------------
 
@@ -344,7 +389,13 @@ export const purchaseResponseSchema = schemaMatches<PurchaseResponse>()(
       japanLocation: z.string(),
       conditionReportUrl: z.string().nullable(),
       knownDefects: z.array(z.string()),
-      images: z.array(z.object({ id: uuid, url: z.string().nullable(), status: z.enum(FileStatus).nullable() })),
+      images: z.array(
+        z.object({
+          id: uuid,
+          url: z.string().nullable(),
+          status: z.enum(FileStatus).nullable(),
+        }),
+      ),
       /** Staff and Heiwa Auto only. */
       carCostJPY: z.number().int().optional(),
     }),
@@ -365,7 +416,10 @@ export const purchaseResponseSchema = schemaMatches<PurchaseResponse>()(
     purchasedByUserName: z.string(),
     purchasedAt: dateTime,
     /** Full breakdown for staff and Heiwa Auto; dealers get the total only. */
-    priceSnapshot: z.union([landedPrice, z.object({ totalBuyPriceNZD: money, calculatedAt: z.string() })]),
+    priceSnapshot: z.union([
+      landedPrice,
+      z.object({ totalBuyPriceNZD: money, calculatedAt: z.string() }),
+    ]),
     componentC,
     fulfilment: z.enum(FulfilmentMethod),
     deliveryAddress: z.string(),
@@ -403,18 +457,46 @@ export const purchaseCountsResponseSchema = z.object({
   /** Per status, over the filters other than status and view. */
   byStatus: z.record(z.enum(PurchaseStatus), z.number().int()),
   /** Per view tab, over the filters other than view. */
-  byView: z.object({ ATTENTION: z.number().int(), ON_TRACK: z.number().int(), DELIVERED: z.number().int() }),
+  byView: z.object({
+    ATTENTION: z.number().int(),
+    ON_TRACK: z.number().int(),
+    DELIVERED: z.number().int(),
+  }),
 });
 
 // --- dealers ----------------------------------------------------------------------
 
-const nissanApproval = z.object({ approvedAt: dateTime, approvedBy: z.string() });
+const nissanOrg = z.enum(['NFS', 'NNZ']);
 
-/** Whether Buy Now is open to a dealership, and why not. */
+/** One Nissan organisation's approval; `legacy` for a dealership approved before dual approval. */
+const orgApproval = z.object({
+  at: dateTime,
+  byUserId: uuid.nullable(),
+  byName: z.string(),
+  legacy: z.boolean(),
+});
+
+/** A Nissan decision in force: the purchase stop or the suspension. */
+const nissanAction = z.object({
+  at: dateTime,
+  byName: z.string(),
+  org: nissanOrg.nullable(),
+  reason: z.string().nullable(),
+});
+
+/** Whether Buy Now is open to a dealership (or, for the dealer's own views, to that user), and why not. */
 const purchasingSchema = z.object({
   allowed: z.boolean(),
   blockedReason: z
-    .enum(['PENDING_APPROVAL', 'RETURNED_FOR_INFO', 'REJECTED', 'SUSPENDED', 'PURCHASING_STOPPED', 'NO_COMPLIANCE_CENTRE'])
+    .enum([
+      'PENDING_APPROVAL',
+      'RETURNED_FOR_INFO',
+      'REJECTED',
+      'SUSPENDED',
+      'PURCHASING_STOPPED',
+      'NO_COMPLIANCE_CENTRE',
+      'USER_RESTRICTED',
+    ])
     .nullable(),
 });
 
@@ -439,19 +521,51 @@ const dealerShape = {
   returnedAt: dateTime.nullable(),
   approvedAt: dateTime.nullable(),
   approvedBy: z.string().nullable(),
-  nissanApprovals: z.object({
-    nissanFinancialServices: nissanApproval.nullable(),
-    nissanNz: nissanApproval.nullable(),
+  approvals: z.object({
+    NFS: orgApproval.nullable(),
+    NNZ: orgApproval.nullable(),
+    complete: z.boolean(),
+    waitingOn: z.array(nissanOrg),
   }),
-  purchasingStop: z.object({ stoppedAt: dateTime, stoppedBy: z.string(), reason: z.string().nullable() }).nullable(),
+  purchasingStop: nissanAction.nullable(),
+  suspension: nissanAction.nullable(),
   purchasing: purchasingSchema,
   createdAt: dateTime,
   updatedAt: dateTime,
 };
 
-export const dealerResponseSchema = schemaMatches<DealerResponse>()(z.object(dealerShape));
+export const dealerResponseSchema = schemaMatches<DealerResponse>()(
+  z.object(dealerShape),
+);
 export const dealerListItemSchema = schemaMatches<DealerListItemResponse>()(
   z.object({ ...dealerShape, purchaseCount: z.number().int() }),
+);
+
+const dealerUserRestriction = z.object({
+  email: z.string(),
+  userName: z.string(),
+  at: dateTime,
+  byName: z.string(),
+  org: nissanOrg,
+  reason: z.string(),
+});
+
+export const dealerUserRestrictionResponseSchema =
+  schemaMatches<DealerUserRestrictionResponse>()(dealerUserRestriction);
+
+export const dealerUsersResponseSchema = schemaMatches<DealerUsersResponse>()(
+  z.object({
+    items: z.array(
+      z.object({
+        id: uuid,
+        fullName: z.string(),
+        email: z.string(),
+        status: z.enum(UserStatus),
+        restriction: dealerUserRestriction.nullable(),
+      }),
+    ),
+    orphanedRestrictions: z.array(dealerUserRestriction),
+  }),
 );
 
 export const dealerCountsResponseSchema = z.object({
@@ -461,6 +575,13 @@ export const dealerCountsResponseSchema = z.object({
     APPROVED: z.number().int(),
     REJECTED: z.number().int(),
   }),
+  byStatus: z.record(z.enum(DealerStatus), z.number().int()),
+  /** The Nissan portal's pages: requests (awaiting approval, returned) and lists (approved, suspended, rejected). */
+  bySection: z.object({ requests: z.number().int(), lists: z.number().int() }),
+  /** Approved dealers whose purchases Nissan has stopped. */
+  restricted: z.number().int(),
+  /** Nissan staff: applications awaiting their own organisation's approval; null for other roles. */
+  awaitingMe: z.number().int().nullable(),
   /** All dealers: applications waiting for review. */
   awaitingReview: z.number().int(),
   /** Approved dealers with no compliance centre, or no delivery rate for their centre and town. */
@@ -480,7 +601,28 @@ const userShape = {
   createdAt: dateTime,
 };
 
-export const userResponseSchema = schemaMatches<UserResponse>()(z.object(userShape));
+export const userResponseSchema = schemaMatches<UserResponse>()(
+  z.object(userShape),
+);
+export const userDetailResponseSchema = schemaMatches<UserDetailResponse>()(
+  z.object({
+    ...userShape,
+    dealer: z.object({ id: uuid, legalTradingName: z.string() }).nullable(),
+  }),
+);
+export const userRoleCountsResponseSchema =
+  schemaMatches<UserRoleCountsResponse>()(
+    z.object({
+      all: z.number().int(),
+      items: z.array(
+        z.object({
+          role: z.enum(UserRole),
+          label: z.string(),
+          count: z.number().int(),
+        }),
+      ),
+    }),
+  );
 const { dealerId: _dealerId, ...currentUserShape } = userShape;
 export const currentUserResponseSchema = schemaMatches<CurrentUserResponse>()(
   z.object({ ...currentUserShape, purchasing: purchasingSchema.nullable() }),
@@ -524,7 +666,9 @@ export const globalSearchResponseSchema = schemaMatches<GlobalSearchResponse>()(
             stockId: z.string(),
             vinChassis: z.string(),
           }),
-          dealer: z.object({ dealerCode: z.string(), legalTradingName: z.string() }).optional(),
+          dealer: z
+            .object({ dealerCode: z.string(), legalTradingName: z.string() })
+            .optional(),
         }),
       )
       .optional(),
@@ -559,10 +703,14 @@ export const loginResponseSchema = schemaMatches<LoginResult>()(
   }),
 );
 
-export const loginCodeResentResponseSchema = schemaMatches<LoginCodeResent>()(z.object({ codeExpiresAt: dateTime }));
+export const loginCodeResentResponseSchema = schemaMatches<LoginCodeResent>()(
+  z.object({ codeExpiresAt: dateTime }),
+);
 
 /** The session body. The refresh token is never in it: it is set as the HttpOnly `ah_refresh` cookie. */
-export const sessionResponseSchema = schemaMatches<Omit<AuthenticatedSession, 'refreshToken'>>()(
+export const sessionResponseSchema = schemaMatches<
+  Omit<AuthenticatedSession, 'refreshToken'>
+>()(
   z.object({
     accessToken: z.string(),
     tokenType: z.literal('Bearer'),
@@ -571,7 +719,10 @@ export const sessionResponseSchema = schemaMatches<Omit<AuthenticatedSession, 'r
   }),
 );
 
-export const resetTokenResponseSchema = z.object({ resetToken: z.string(), expiresAt: dateTime });
+export const resetTokenResponseSchema = z.object({
+  resetToken: z.string(),
+  expiresAt: dateTime,
+});
 export const messageResponseSchema = z.object({ message: z.string() });
 
 // --- files ------------------------------------------------------------------------
@@ -588,7 +739,9 @@ export const fileResponseSchema = schemaMatches<FileResponse>()(
   }),
 );
 
-export const fileBatchResponseSchema = z.object({ items: z.array(fileResponseSchema) });
+export const fileBatchResponseSchema = z.object({
+  items: z.array(fileResponseSchema),
+});
 
 export const signedUrlResponseSchema = schemaMatches<SignedUrl>()(
   z.object({ url: z.string(), expiresAt: dateTime }),
@@ -599,22 +752,41 @@ const uploadUrlSchema = schemaMatches<UploadUrlResponse>()(
     fileId: uuid,
     uploadUrl: z.string(),
     method: z.literal('PUT'),
-    headers: z.object({ 'x-ms-blob-type': z.literal('BlockBlob'), 'Content-Type': z.string() }),
+    headers: z.object({
+      'x-ms-blob-type': z.literal('BlockBlob'),
+      'Content-Type': z.string(),
+    }),
     expiresAt: dateTime,
   }),
 );
 
-export const uploadUrlsResponseSchema = z.object({ items: z.array(uploadUrlSchema) });
+export const uploadUrlsResponseSchema = z.object({
+  items: z.array(uploadUrlSchema),
+});
 
 const completeUploadItemSchema = schemaMatches<CompleteUploadItem>()(
   z.discriminatedUnion('outcome', [
-    z.object({ fileId: uuid, outcome: z.literal('STORED'), file: fileResponseSchema }),
-    z.object({ fileId: uuid, outcome: z.literal('REJECTED'), reason: z.string() }),
-    z.object({ fileId: uuid, outcome: z.literal('NOT_UPLOADED'), reason: z.string() }),
+    z.object({
+      fileId: uuid,
+      outcome: z.literal('STORED'),
+      file: fileResponseSchema,
+    }),
+    z.object({
+      fileId: uuid,
+      outcome: z.literal('REJECTED'),
+      reason: z.string(),
+    }),
+    z.object({
+      fileId: uuid,
+      outcome: z.literal('NOT_UPLOADED'),
+      reason: z.string(),
+    }),
   ]),
 );
 
-export const completeUploadsResponseSchema = z.object({ items: z.array(completeUploadItemSchema) });
+export const completeUploadsResponseSchema = z.object({
+  items: z.array(completeUploadItemSchema),
+});
 
 // --- notifications ----------------------------------------------------------------
 
@@ -633,17 +805,29 @@ const notificationSchema = schemaMatches<NotificationResponse>()(
   }),
 );
 
-export const notificationPageResponseSchema = schemaMatches<NotificationPageResponse>()(
-  z.object({ items: z.array(notificationSchema), nextCursor: z.string().nullable(), unreadCount: z.number().int() }),
-);
+export const notificationPageResponseSchema =
+  schemaMatches<NotificationPageResponse>()(
+    z.object({
+      items: z.array(notificationSchema),
+      nextCursor: z.string().nullable(),
+      unreadCount: z.number().int(),
+    }),
+  );
 
-export const markNotificationReadResponseSchema = schemaMatches<MarkNotificationReadResponse>()(
-  z.object({ id: uuid, unread: z.literal(false), readAt: dateTime, unreadCount: z.number().int() }),
-);
+export const markNotificationReadResponseSchema =
+  schemaMatches<MarkNotificationReadResponse>()(
+    z.object({
+      id: uuid,
+      unread: z.literal(false),
+      readAt: dateTime,
+      unreadCount: z.number().int(),
+    }),
+  );
 
-export const markAllNotificationsReadResponseSchema = schemaMatches<MarkAllNotificationsReadResponse>()(
-  z.object({ markedRead: z.number().int(), unreadCount: z.number().int() }),
-);
+export const markAllNotificationsReadResponseSchema =
+  schemaMatches<MarkAllNotificationsReadResponse>()(
+    z.object({ markedRead: z.number().int(), unreadCount: z.number().int() }),
+  );
 
 // --- settings ---------------------------------------------------------------------
 
@@ -656,20 +840,29 @@ const complianceCentre = z.object({
 const componentCConfig = z.object({
   complianceCentres: z.array(complianceCentre),
   deliveryRates: z.array(
-    z.object({ id: z.string(), complianceCentreId: z.enum(ComplianceCentreId), dealerLocation: z.string(), rateNZD: money }),
+    z.object({
+      id: z.string(),
+      complianceCentreId: z.enum(ComplianceCentreId),
+      dealerLocation: z.string(),
+      rateNZD: money,
+    }),
   ),
 });
 const recipient = z.object({ name: z.string(), email: z.string() });
 
-export const publicSettingsResponseSchema = schemaMatches<PublicSettingsResponse>()(
-  z.object({
-    limits: z.object({ maxVehicleImages: z.number().int(), maxZipsPerUploadBatch: z.number().int() }),
-    listingHours: z.number().int(),
-    termsVersion: z.string(),
-    complianceCentres: z.array(complianceCentre),
-    deliveryLocations: z.array(z.string()),
-  }),
-);
+export const publicSettingsResponseSchema =
+  schemaMatches<PublicSettingsResponse>()(
+    z.object({
+      limits: z.object({
+        maxVehicleImages: z.number().int(),
+        maxZipsPerUploadBatch: z.number().int(),
+      }),
+      listingHours: z.number().int(),
+      termsVersion: z.string(),
+      complianceCentres: z.array(complianceCentre),
+      deliveryLocations: z.array(z.string()),
+    }),
+  );
 
 const dealerSettingsSchema = schemaMatches<DealerSettingsResponse>()(
   z.object({
@@ -682,32 +875,66 @@ const dealerSettingsSchema = schemaMatches<DealerSettingsResponse>()(
   }),
 );
 
-export const adminSettingsResponseSchema = schemaMatches<AdminSettingsResponse>()(
-  z.object({
-    pricing: z.object({
-      agentFeeBrackets: z.array(z.object({ id: z.string(), minCarCostJPY: z.number(), agentFeeJPY: z.number() })),
-      locationCharges: z.array(z.object({ id: z.string(), location: z.string(), chargeJPY: z.number() })),
-      jpyPerNzd: z.number(),
-      declaredFreightNZD: money,
-      customsRate: z.number(),
-      componentBItems: z.array(componentBItem),
+export const adminSettingsResponseSchema =
+  schemaMatches<AdminSettingsResponse>()(
+    z.object({
+      pricing: z.object({
+        agentFeeBrackets: z.array(
+          z.object({
+            id: z.string(),
+            minCarCostJPY: z.number(),
+            agentFeeJPY: z.number(),
+          }),
+        ),
+        locationCharges: z.array(
+          z.object({
+            id: z.string(),
+            location: z.string(),
+            chargeJPY: z.number(),
+          }),
+        ),
+        jpyPerNzd: z.number(),
+        declaredFreightNZD: money,
+        customsRate: z.number(),
+        componentBItems: z.array(componentBItem),
+      }),
+      componentC: componentCConfig,
+      email: z.object({
+        nissanJapan: recipient,
+        heiwaAuto: recipient,
+        autohubCc: recipient,
+        nissanFinancialServices: recipient,
+        nissanNz: recipient,
+      }),
+      listingHours: z.number().int(),
+      termsVersion: z.string(),
+      updatedAt: dateTime,
     }),
-    componentC: componentCConfig,
-    email: z.object({
-      nissanJapan: recipient,
-      heiwaAuto: recipient,
-      autohubCc: recipient,
-      nissanFinancialServices: recipient,
-      nissanNz: recipient,
+  );
+
+/** One row of the dealer approval trail. */
+export const approvalTrailItemSchema =
+  schemaMatches<ApprovalTrailItemResponse>()(
+    z.object({
+      id: uuid,
+      occurredAt: dateTime,
+      dealerId: z.string(),
+      dealerName: z.string().nullable(),
+      action: z.string(),
+      event: z.string(),
+      actorName: z.string().nullable(),
+      actorEmail: z.string().nullable(),
+      actorRole: z.enum(UserRole).nullable(),
+      org: z.enum(['NFS', 'NNZ']).nullable(),
+      details: z.string(),
     }),
-    listingHours: z.number().int(),
-    termsVersion: z.string(),
-    updatedAt: dateTime,
-  }),
-);
+  );
 
 /** Admins get the full settings; everyone else the dealer-safe view. */
-export const settingsForCurrentUserSchema = z.union([adminSettingsResponseSchema, dealerSettingsSchema]);
+export const settingsForCurrentUserSchema = z.union([
+  adminSettingsResponseSchema,
+  dealerSettingsSchema,
+]);
 
 // --- vehicle photos and the auto-match queue ------------------------------------
 
@@ -726,18 +953,33 @@ export const photoMatchResponseSchema = schemaMatches<PhotoMatchResponse>()(
             imageCount: z.number().int(),
           })
           .nullable(),
-        queued: z.object({ entryId: uuid, photoCount: z.number().int() }).nullable(),
+        queued: z
+          .object({ entryId: uuid, photoCount: z.number().int() })
+          .nullable(),
       }),
     ),
   }),
 );
 
-const photoCounts = { added: z.number().int(), duplicates: z.number().int(), overLimit: z.number().int() };
+const photoCounts = {
+  added: z.number().int(),
+  duplicates: z.number().int(),
+  overLimit: z.number().int(),
+};
 
 export const submitPhotosResponseSchema = schemaMatches<SubmitPhotosResponse>()(
   z.object({
-    attached: z.array(z.object({ key: z.string(), vehicleId: uuid, stockId: z.string(), ...photoCounts })),
-    queued: z.array(z.object({ key: z.string(), entryId: uuid, ...photoCounts })),
+    attached: z.array(
+      z.object({
+        key: z.string(),
+        vehicleId: uuid,
+        stockId: z.string(),
+        ...photoCounts,
+      }),
+    ),
+    queued: z.array(
+      z.object({ key: z.string(), entryId: uuid, ...photoCounts }),
+    ),
     skippedKeys: z.array(z.string()),
     attachedPhotosCount: z.number().int(),
     updatedVehiclesCount: z.number().int(),
@@ -756,14 +998,25 @@ export const queueEntryResponseSchema = schemaMatches<QueueEntryResponse>()(
     savedByEmail: z.string(),
     savedAt: dateTime,
     updatedAt: dateTime,
-    photos: z.array(z.object({ storedFileId: uuid, status: z.enum(FileStatus), url: z.string().nullable() })),
+    photos: z.array(
+      z.object({
+        storedFileId: uuid,
+        status: z.enum(FileStatus),
+        url: z.string().nullable(),
+      }),
+    ),
   }),
 );
 
 // --- audit ------------------------------------------------------------------------
 
+/** A before or after value in an audit change; lists and objects arrive flattened to text. */
+const auditValue = z.union([z.string(), z.number(), z.boolean()]).nullable();
+
 /** `metadata` is free-form JSON, so it is added after the check. */
-export const auditLogResponseSchema = schemaMatches<Omit<AuditLogResponse, 'metadata'>>()(
+export const auditLogResponseSchema = schemaMatches<
+  Omit<AuditLogResponse, 'metadata'>
+>()(
   z.object({
     id: uuid,
     occurredAt: dateTime,
@@ -777,6 +1030,14 @@ export const auditLogResponseSchema = schemaMatches<Omit<AuditLogResponse, 'meta
     requestId: z.string().nullable(),
     category: z.enum(AUDIT_CATEGORIES).nullable(),
     actor: z.object({ fullName: z.string(), email: z.string() }).nullable(),
+    changes: z.array(
+      z.object({
+        field: z.string(),
+        label: z.string(),
+        from: auditValue,
+        to: auditValue,
+      }),
+    ),
   }),
 ).extend({
   /** Non-sensitive context of the action. */
@@ -800,96 +1061,116 @@ const topDealer = z.object({
   purchaseValueNZD: money,
 });
 
-export const dashboardSummaryResponseSchema = schemaMatches<DashboardSummaryResponse>()(
-  z.object({
-    generatedAt: dateTime,
-    period: z.object({
-      preset: z.enum(['7D', '30D', '90D', '12M', 'CUSTOM']),
-      label: z.string(),
-      comparisonLabel: z.string(),
-      from: dateTime,
-      to: dateTime,
-      previousFrom: dateTime,
-      previousTo: dateTime,
-      days: z.number().int(),
-      timeZone: z.string(),
-    }),
-    kpis: z.object({
-      purchaseValueNZD: comparison,
-      purchaseCount: comparison,
-      deliveredCount: comparison,
-      inProgressCount: comparison,
-      vehiclesListed: comparison,
-      dealersApproved: comparison,
-      sellThroughRate: z.object({
-        current: z.number(),
-        previous: z.number(),
-        soldCurrent: z.number().int(),
-        offeredCurrent: z.number().int(),
-        soldPrevious: z.number().int(),
-        offeredPrevious: z.number().int(),
-      }),
-      activeDealers: comparison,
-    }),
-    inventory: z.object({
-      liveNow: z.number().int(),
-      draftCount: z.number().int(),
-      pendingDealers: z.number().int(),
-      returnedDealers: z.number().int(),
-      approvedDealersTotal: z.number().int(),
-      missingImagesCount: z.number().int(),
-    }),
-    monthlySeries: z.array(
-      z.object({
-        key: z.string(),
+export const dashboardSummaryResponseSchema =
+  schemaMatches<DashboardSummaryResponse>()(
+    z.object({
+      generatedAt: dateTime,
+      period: z.object({
+        preset: z.enum(['7D', '30D', '90D', '12M', 'CUSTOM']),
         label: z.string(),
-        fullLabel: z.string(),
+        comparisonLabel: z.string(),
         from: dateTime,
         to: dateTime,
-        purchaseValueNZD: money,
-        purchaseCount: z.number().int(),
-        vehiclesListed: z.number().int(),
-        dealersApproved: z.number().int(),
-        sellThroughRate: z.number(),
+        previousFrom: dateTime,
+        previousTo: dateTime,
+        days: z.number().int(),
+        timeZone: z.string(),
       }),
-    ),
-    pipeline: z.array(
-      z.object({ order: z.number().int(), status: z.enum(PurchaseStatus), label: z.string(), count: z.number().int() }),
-    ),
-    attentionQueue: z.array(
-      z.object({
-        purchaseId: uuid,
-        purchaseNumber: z.string(),
-        status: z.enum(PurchaseStatus),
-        vehicleLabel: z.string(),
-        year: z.number().int(),
-        make: z.string(),
-        model: z.string(),
-        stockId: z.string(),
-        dealerName: z.string(),
-        lastActivityAt: dateTime,
-        needsDailyUpdate: z.boolean(),
+      kpis: z.object({
+        purchaseValueNZD: comparison,
+        purchaseCount: comparison,
+        deliveredCount: comparison,
+        inProgressCount: comparison,
+        vehiclesListed: comparison,
+        dealersApproved: comparison,
+        sellThroughRate: z.object({
+          current: z.number(),
+          previous: z.number(),
+          soldCurrent: z.number().int(),
+          offeredCurrent: z.number().int(),
+          soldPrevious: z.number().int(),
+          offeredPrevious: z.number().int(),
+        }),
+        activeDealers: comparison,
       }),
-    ),
-    attentionTotal: z.number().int(),
-    endingSoon: z.array(
-      z.object({
-        id: uuid,
-        stockId: z.string(),
-        model: z.string(),
-        grade: z.string(),
-        year: z.number().int(),
-        listingExpiresAt: dateTime,
-        hoursRemaining: z.number(),
-        totalBuyPriceNZD: money,
-        imageUrl: z.string().nullable(),
+      inventory: z.object({
+        liveNow: z.number().int(),
+        draftCount: z.number().int(),
+        pendingDealers: z.number().int(),
+        returnedDealers: z.number().int(),
+        approvedDealersTotal: z.number().int(),
+        missingImagesCount: z.number().int(),
       }),
-    ),
-    endingSoonCounts: z.object({ all: z.number().int(), within6h: z.number().int(), within24h: z.number().int() }),
-    topDealersByCount: z.array(topDealer),
-    topDealersByValue: z.array(topDealer),
-  }),
-);
+      /**
+       * Dealer users by Buy Now access, right now (not the period); total = active + restricted +
+       * suspended. Pending-activation users and dealerships not approved or suspended are left out.
+       */
+      members: z.object({
+        total: z.number().int(),
+        active: z.number().int(),
+        restricted: z.number().int(),
+        suspended: z.number().int(),
+      }),
+      monthlySeries: z.array(
+        z.object({
+          key: z.string(),
+          label: z.string(),
+          fullLabel: z.string(),
+          from: dateTime,
+          to: dateTime,
+          purchaseValueNZD: money,
+          purchaseCount: z.number().int(),
+          vehiclesListed: z.number().int(),
+          dealersApproved: z.number().int(),
+          sellThroughRate: z.number(),
+        }),
+      ),
+      pipeline: z.array(
+        z.object({
+          order: z.number().int(),
+          status: z.enum(PurchaseStatus),
+          label: z.string(),
+          count: z.number().int(),
+        }),
+      ),
+      attentionQueue: z.array(
+        z.object({
+          purchaseId: uuid,
+          purchaseNumber: z.string(),
+          status: z.enum(PurchaseStatus),
+          vehicleLabel: z.string(),
+          year: z.number().int(),
+          make: z.string(),
+          model: z.string(),
+          stockId: z.string(),
+          dealerName: z.string(),
+          lastActivityAt: dateTime,
+          needsDailyUpdate: z.boolean(),
+        }),
+      ),
+      attentionTotal: z.number().int(),
+      endingSoon: z.array(
+        z.object({
+          id: uuid,
+          stockId: z.string(),
+          model: z.string(),
+          grade: z.string(),
+          year: z.number().int(),
+          listingExpiresAt: dateTime,
+          hoursRemaining: z.number(),
+          totalBuyPriceNZD: money,
+          imageUrl: z.string().nullable(),
+        }),
+      ),
+      endingSoonCounts: z.object({
+        all: z.number().int(),
+        within6h: z.number().int(),
+        within24h: z.number().int(),
+      }),
+      topDealersByCount: z.array(topDealer),
+      topDealersByValue: z.array(topDealer),
+    }),
+  );
 
 // --- NFS Japan vehicle imports ------------------------------------------------------
 
@@ -912,25 +1193,28 @@ const importBatchShape = {
   startedBy: z.string().nullable(),
 };
 
-export const importBatchResponseSchema = schemaMatches<ImportBatchResponse>()(z.object(importBatchShape));
-
-export const importBatchDetailResponseSchema = schemaMatches<ImportBatchDetailResponse>()(
-  z.object({
-    ...importBatchShape,
-    issues: z.array(
-      z.object({
-        scope: z.enum(VehicleImportIssueScope),
-        outcome: z.enum(VehicleImportIssueOutcome),
-        line: z.number().int().nullable(),
-        chassisNumber: z.string().nullable(),
-        fileName: z.string().nullable(),
-        columnName: z.string().nullable(),
-        message: z.string(),
-        vehicleId: uuid.nullable(),
-      }),
-    ),
-  }),
+export const importBatchResponseSchema = schemaMatches<ImportBatchResponse>()(
+  z.object(importBatchShape),
 );
+
+export const importBatchDetailResponseSchema =
+  schemaMatches<ImportBatchDetailResponse>()(
+    z.object({
+      ...importBatchShape,
+      issues: z.array(
+        z.object({
+          scope: z.enum(VehicleImportIssueScope),
+          outcome: z.enum(VehicleImportIssueOutcome),
+          line: z.number().int().nullable(),
+          chassisNumber: z.string().nullable(),
+          fileName: z.string().nullable(),
+          columnName: z.string().nullable(),
+          message: z.string(),
+          vehicleId: uuid.nullable(),
+        }),
+      ),
+    }),
+  );
 
 export const runImportResponseSchema = schemaMatches<RunImportResponse>()(
   z.discriminatedUnion('result', [
@@ -956,17 +1240,31 @@ export const runImportResponseSchema = schemaMatches<RunImportResponse>()(
   ]),
 );
 
-export const checkVehicleFileResponseSchema = schemaMatches<CheckVehicleFileResponse>()(
-  z.object({
-    batchRejected: z.boolean(),
-    batchErrors: z.array(z.object({ line: z.number().int().nullable(), message: z.string() })),
-    accepted: z.array(z.object({ line: z.number().int(), chassisNumber: z.string(), photoCount: z.number().int() })),
-    rejected: z.array(
-      z.object({
-        line: z.number().int(),
-        chassisNumber: z.string().nullable(),
-        errors: z.array(z.object({ column: z.enum(NFS_VEHICLE_CSV_COLUMNS).nullable(), message: z.string() })),
-      }),
-    ),
-  }),
-);
+export const checkVehicleFileResponseSchema =
+  schemaMatches<CheckVehicleFileResponse>()(
+    z.object({
+      batchRejected: z.boolean(),
+      batchErrors: z.array(
+        z.object({ line: z.number().int().nullable(), message: z.string() }),
+      ),
+      accepted: z.array(
+        z.object({
+          line: z.number().int(),
+          chassisNumber: z.string(),
+          photoCount: z.number().int(),
+        }),
+      ),
+      rejected: z.array(
+        z.object({
+          line: z.number().int(),
+          chassisNumber: z.string().nullable(),
+          errors: z.array(
+            z.object({
+              column: z.enum(NFS_VEHICLE_CSV_COLUMNS).nullable(),
+              message: z.string(),
+            }),
+          ),
+        }),
+      ),
+    }),
+  );

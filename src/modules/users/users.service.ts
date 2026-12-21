@@ -1,17 +1,34 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { RequestContext } from '../../common/context/request-context.js';
-import { toCursorPage, toNumberedPage, type Page } from '../../common/http/pagination.js';
+import {
+  toCursorPage,
+  toNumberedPage,
+  type Page,
+} from '../../common/http/pagination.js';
 import { DatabaseService, type Tx } from '../../database/database.service.js';
-import { isForeignKeyViolation, isUniqueViolation } from '../../database/prisma-errors.js';
+import {
+  isForeignKeyViolation,
+  isUniqueViolation,
+} from '../../database/prisma-errors.js';
 import { AuditAction } from '../audit/audit-actions.js';
+import { changesMetadata, fieldChanges } from '../audit/audit-changes.js';
 import { AuditService } from '../audit/audit.service.js';
 import { MailService } from '../mail/mail.service.js';
 import { SessionsService } from '../sessions/sessions.service.js';
 import {
   toCurrentUserResponse,
+  toUserDetailResponse,
   toUserResponse,
+  toUserRoleCountsResponse,
   type CurrentUserResponse,
+  type UserDetailResponse,
   type UserResponse,
+  type UserRoleCountsResponse,
 } from './user.response.js';
 import { UsersRepository, type UserRecord } from './users.repository.js';
 import {
@@ -20,6 +37,7 @@ import {
   type ListUsersQuery,
   type UpdateUserInput,
   type UpdateUserStatusInput,
+  type UserRoleCountsQuery,
 } from './users.schemas.js';
 
 /**
@@ -46,7 +64,10 @@ export class UsersService {
     return this.db.asCurrentUser(async (tx) => {
       const user = await this.users.findById(tx, principal.userId);
       if (!user) throw new NotFoundException();
-      return toCurrentUserResponse(user, await this.users.dealerPurchasingState(tx, user.dealerId));
+      return toCurrentUserResponse(
+        user,
+        await this.users.dealerPurchasingState(tx, user.dealerId, user.email),
+      );
     });
   }
 
@@ -59,6 +80,22 @@ export class UsersService {
     });
   }
 
+  /** One user. 404 when the id does not exist or RLS hides it, so the two cannot be told apart. */
+  findOne(userId: string): Promise<UserDetailResponse> {
+    return this.db.asCurrentUser(async (tx) => {
+      const user = await this.users.findDetailById(tx, userId);
+      if (!user) throw new NotFoundException('User not found');
+      return toUserDetailResponse(user);
+    });
+  }
+
+  /** Users per role for the role filter, narrowed by the other GET /users filters. */
+  roleCounts(query: UserRoleCountsQuery): Promise<UserRoleCountsResponse> {
+    return this.db.asCurrentUser(async (tx) =>
+      toUserRoleCountsResponse(await this.users.countByRole(tx, query)),
+    );
+  }
+
   /**
    * Creates an account in PENDING_ACTIVATION. There is no initial password:
    * the user sets one through the emailed one-time-code flow. The invitation
@@ -67,14 +104,21 @@ export class UsersService {
   async create(input: CreateUserInput): Promise<UserResponse> {
     const principal = this.requirePrincipal();
     const user = await this.db.asCurrentUser(async (tx) => {
-      if (input.dealerId && !(await tx.dealer.findUnique({ where: { id: input.dealerId }, select: { id: true } }))) {
+      if (
+        input.dealerId &&
+        !(await tx.dealer.findUnique({
+          where: { id: input.dealerId },
+          select: { id: true },
+        }))
+      ) {
         throw new BadRequestException('Unknown dealer');
       }
       let created: UserRecord;
       try {
         created = await this.users.create(tx, input);
       } catch (error) {
-        if (isUniqueViolation(error)) throw new ConflictException('A user with this email already exists');
+        if (isUniqueViolation(error))
+          throw new ConflictException('A user with this email already exists');
         throw error;
       }
       await this.audit.record(tx, {
@@ -109,8 +153,13 @@ export class UsersService {
    */
   async update(userId: string, input: UpdateUserInput): Promise<UserResponse> {
     const principal = this.requirePrincipal();
-    if (userId === principal.userId && (input.role !== undefined || input.dealerId !== undefined)) {
-      throw new BadRequestException('You cannot change the role or dealership of your own account');
+    if (
+      userId === principal.userId &&
+      (input.role !== undefined || input.dealerId !== undefined)
+    ) {
+      throw new BadRequestException(
+        'You cannot change the role or dealership of your own account',
+      );
     }
 
     const user = await this.db.asCurrentUser(async (tx) => {
@@ -118,16 +167,27 @@ export class UsersService {
       if (!existing) throw new NotFoundException();
 
       const role = input.role ?? existing.role;
-      const dealerId = input.dealerId !== undefined ? input.dealerId : existing.dealerId;
+      const dealerId =
+        input.dealerId !== undefined ? input.dealerId : existing.dealerId;
       if (isDealerRole(role) !== (dealerId !== null)) {
-        throw new BadRequestException('The DEALER role requires a dealerId; other roles must not have one');
+        throw new BadRequestException(
+          'The DEALER role requires a dealerId; other roles must not have one',
+        );
       }
-      if (input.dealerId && !(await tx.dealer.findUnique({ where: { id: input.dealerId }, select: { id: true } }))) {
+      if (
+        input.dealerId &&
+        !(await tx.dealer.findUnique({
+          where: { id: input.dealerId },
+          select: { id: true },
+        }))
+      ) {
         throw new BadRequestException('Unknown dealer');
       }
 
       const changes = {
-        ...(input.fullName !== undefined && input.fullName !== existing.fullName ? { fullName: input.fullName } : {}),
+        ...(input.fullName !== undefined && input.fullName !== existing.fullName
+          ? { fullName: input.fullName }
+          : {}),
         ...(role !== existing.role ? { role } : {}),
         ...(dealerId !== existing.dealerId ? { dealerId } : {}),
       };
@@ -140,11 +200,19 @@ export class UsersService {
         target: { type: 'user', id: userId },
         metadata: {
           updatedFields: Object.keys(changes),
-          ...(changes.role ? { roleFrom: existing.role, roleTo: changes.role } : {}),
-          ...('dealerId' in changes ? { dealerFrom: existing.dealerId, dealerTo: dealerId } : {}),
+          ...(changes.role
+            ? { roleFrom: existing.role, roleTo: changes.role }
+            : {}),
+          ...('dealerId' in changes
+            ? { dealerFrom: existing.dealerId, dealerTo: dealerId }
+            : {}),
+          ...changesMetadata(fieldChanges(existing, updated, Object.keys(changes))),
         },
       });
-      if (changes.role && (existing.role === 'AUTOHUB_ADMIN' || changes.role === 'AUTOHUB_ADMIN')) {
+      if (
+        changes.role &&
+        (existing.role === 'AUTOHUB_ADMIN' || changes.role === 'AUTOHUB_ADMIN')
+      ) {
         await this.alertOtherAdmins(tx, [principal.userId, userId], {
           subject: 'AutoHub administrator role changed',
           text: `${principal.email} changed the role of ${existing.email} from ${existing.role} to ${changes.role}.`,
@@ -189,7 +257,11 @@ export class UsersService {
         action: AuditAction.UserDeleted,
         outcome: 'SUCCESS',
         target: { type: 'user', id: userId },
-        metadata: { role: existing.role, status: existing.status, dealerId: existing.dealerId },
+        metadata: {
+          role: existing.role,
+          status: existing.status,
+          dealerId: existing.dealerId,
+        },
       });
       if (existing.role === 'AUTOHUB_ADMIN') {
         await this.alertOtherAdmins(tx, [principal.userId], {
@@ -200,10 +272,15 @@ export class UsersService {
     });
   }
 
-  async updateStatus(userId: string, { status }: UpdateUserStatusInput): Promise<UserResponse> {
+  async updateStatus(
+    userId: string,
+    { status }: UpdateUserStatusInput,
+  ): Promise<UserResponse> {
     const principal = this.requirePrincipal();
     if (userId === principal.userId) {
-      throw new BadRequestException('You cannot change the status of your own account');
+      throw new BadRequestException(
+        'You cannot change the status of your own account',
+      );
     }
 
     const user = await this.db.asCurrentUser(async (tx) => {
@@ -214,7 +291,11 @@ export class UsersService {
         action: AuditAction.UserStatusChanged,
         outcome: 'SUCCESS',
         target: { type: 'user', id: userId },
-        metadata: { from: existing.status, to: status },
+        metadata: {
+          from: existing.status,
+          to: status,
+          ...changesMetadata(fieldChanges(existing, updated, ['status'])),
+        },
       });
       if (existing.role === 'AUTOHUB_ADMIN' && existing.status !== status) {
         await this.alertOtherAdmins(tx, [principal.userId, userId], {
@@ -228,7 +309,9 @@ export class UsersService {
     if (status === 'SUSPENDED') {
       // Access tokens are already rejected (the guard re-checks status per request);
       // revoking sessions also stops any further refresh.
-      await this.db.asSystem((tx) => this.sessions.revokeAllForUser(tx, userId, 'user_suspended'));
+      await this.db.asSystem((tx) =>
+        this.sessions.revokeAllForUser(tx, userId, 'user_suspended'),
+      );
     }
     return toUserResponse(user);
   }
@@ -251,7 +334,8 @@ export class UsersService {
 
   private requirePrincipal() {
     const principal = RequestContext.principal();
-    if (!principal) throw new Error('UsersService requires an authenticated principal');
+    if (!principal)
+      throw new Error('UsersService requires an authenticated principal');
     return principal;
   }
 }

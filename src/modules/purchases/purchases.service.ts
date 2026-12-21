@@ -12,6 +12,7 @@ import { DatabaseService } from '../../database/database.service.js';
 import { isUniqueViolation } from '../../database/prisma-errors.js';
 import type { FileStatus } from '../../generated/prisma/enums.js';
 import { AuditAction } from '../audit/audit-actions.js';
+import { changesMetadata, fieldChanges, toAuditValue } from '../audit/audit-changes.js';
 import { AuditService } from '../audit/audit.service.js';
 import { hasPermission, Permission } from '../authorization/permissions.js';
 import { MailService } from '../mail/mail.service.js';
@@ -43,6 +44,8 @@ const NOT_APPROVED_MESSAGES: Partial<Record<string, string>> = {
 };
 const PURCHASING_STOPPED_MESSAGE =
   'Nissan has stopped purchases for your dealership. Please contact Nissan New Zealand or Nissan Financial Services.';
+const USER_RESTRICTED_MESSAGE =
+  'Nissan has restricted your account from purchasing. Please contact Nissan New Zealand or Nissan Financial Services.';
 
 @Injectable()
 export class PurchasesService {
@@ -109,6 +112,13 @@ export class PurchasesService {
         }
         if (!dealer.complianceCentreId) {
           throw new BadRequestException('Dealership compliance centre must be assigned before purchasing');
+        }
+        const restriction = await tx.dealerUserRestriction.findUnique({
+          where: { dealerId_email: { dealerId, email: principal.email } },
+          select: { id: true },
+        });
+        if (restriction) {
+          throw new ForbiddenException(USER_RESTRICTED_MESSAGE);
         }
 
         const locked = await this.purchases.lockVehicleRow(tx, input.vehicleId);
@@ -406,6 +416,12 @@ export class PurchasesService {
           fromStatus: current.status,
           toStatus: next,
           ...(vesselName ? { vesselName } : {}),
+          ...changesMetadata([
+            { field: 'status', from: current.status, to: next },
+            ...(vesselName && vesselName !== current.vesselName
+              ? [{ field: 'vesselName', from: toAuditValue(current.vesselName), to: vesselName }]
+              : []),
+          ]),
         },
       });
 
@@ -449,6 +465,7 @@ export class PurchasesService {
         metadata: {
           purchaseNumber: updated.purchaseNumber,
           fields: Object.keys(normalized),
+          ...changesMetadata(fieldChanges(existing, updated, Object.keys(normalized))),
         },
       });
       const names = await this.purchases.findUserNames(tx, [updated.purchasedByUserId]);

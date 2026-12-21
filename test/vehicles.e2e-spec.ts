@@ -464,9 +464,12 @@ describe('Vehicles inventory, batch upload & 72h expiry (e2e)', () => {
     });
 
     // Single create without a Stock ID: the server assigns NIS-<year>-<number> and derives year / grade / make.
-    const created = await asAdmin(t.http().post('/api/v1/vehicles')).send({ ...npsRow(`C27-${tag}1`), publish: true }).expect(201);
+    const created = await asAdmin(t.http().post('/api/v1/vehicles'))
+      .send({ ...npsRow(`C27-${tag}1`), bodyType: 'mpv', publish: true })
+      .expect(201);
     expect(created.body.stockId).toMatch(/^NIS-\d{4}-\d{4,}$/);
     expect(created.body).toMatchObject({
+      bodyType: 'MPV',
       make: 'Nissan',
       year: 2019,
       transmission: 'CAT',
@@ -489,7 +492,7 @@ describe('Vehicles inventory, batch upload & 72h expiry (e2e)', () => {
 
     // Dealers see the NPS fields and remarks, never the memo.
     const dealerView = await asDealer(t.http().get(`/api/v1/vehicles/${created.body.id}`)).expect(200);
-    expect(dealerView.body).toMatchObject({ modelCode: `5BA-${tag}`, remarks: 'Rear bumper scuffs', lotNo: `L${tag}` });
+    expect(dealerView.body).toMatchObject({ modelCode: `5BA-${tag}`, remarks: 'Rear bumper scuffs', lotNo: `L${tag}`, bodyType: 'MPV' });
     expect(dealerView.body).not.toHaveProperty('memo');
 
     // Filters on auction grade and vehicle history; search covers model code, lot no. and chassis.
@@ -523,8 +526,16 @@ describe('Vehicles inventory, batch upload & 72h expiry (e2e)', () => {
       carCostJPY: 395_000,
       auctionGrade: '4',
       memo: 'Internal: bid ceiling 400k',
+      bodyType: 'MPV', // the row left it out, so the vehicle keeps it
     });
     expect(upsert.body.items[1]).toMatchObject({ id: withdrawnId, remarks: 'Bumper repaired', status: 'WITHDRAWN' });
+
+    // PATCH changes the body type (any case), clears it with null, and refuses one outside the list.
+    const vehiclePath = `/api/v1/vehicles/${created.body.id}`;
+    expect((await asAdmin(t.http().patch(vehiclePath)).send({ bodyType: 'van' }).expect(200)).body.bodyType).toBe('Van');
+    expect((await asAdmin(t.http().patch(vehiclePath)).send({ bodyType: null }).expect(200)).body.bodyType).toBeNull();
+    const badBody = await asAdmin(t.http().patch(vehiclePath)).send({ bodyType: 'Coupe' }).expect(400);
+    expect(JSON.stringify(badBody.body)).toContain('Body type must be one of');
 
     // A sold chassis cannot be updated by the sheet.
     await t.owner.query(`UPDATE vehicles SET status = 'SOLD', sold_at = now() WHERE id = $1`, [batch.body.items[0].id]);

@@ -116,6 +116,25 @@ describe('Programme settings & pricing (e2e)', () => {
     expect(audit.rowCount).toBeGreaterThanOrEqual(1);
   });
 
+  it('shows in the audit log what each setting was before and what it became', async () => {
+    const send = (body: object) =>
+      t.http().patch('/api/v1/settings').set('Authorization', `Bearer ${admin.accessToken}`).send(body).expect(200);
+    await send({ listingHours: 60, pricing: { ...DEFAULT_PROGRAMME_SETTINGS.pricing, customsRate: 0.15 } });
+    await send({ listingHours: 66, pricing: { ...DEFAULT_PROGRAMME_SETTINGS.pricing, customsRate: 0.17 } });
+
+    const res = await t
+      .http()
+      .get('/api/v1/audit-logs')
+      .query({ action: 'settings.updated', actorUserId: admin.id, limit: 1 })
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .expect(200);
+
+    expect(res.body.items[0].changes).toEqual([
+      { field: 'pricing.customsRate', label: 'Pricing › Customs rate', from: 0.15, to: 0.17 },
+      { field: 'listingHours', label: 'Buy Now listing window (hours)', from: 60, to: 66 },
+    ]);
+  });
+
   it('resets everything except the party email addresses to defaults, for admins only', async () => {
     const customEmail = {
       ...DEFAULT_PROGRAMME_SETTINGS.email,

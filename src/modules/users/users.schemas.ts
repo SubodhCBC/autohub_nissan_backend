@@ -16,7 +16,8 @@ export const createUserSchema = z
   })
   .refine((input) => isDealerRole(input.role) === (input.dealerId !== null), {
     path: ['dealerId'],
-    message: 'the DEALER role requires a dealerId; other roles must not have one',
+    message:
+      'the DEALER role requires a dealerId; other roles must not have one',
   });
 
 export type CreateUserInput = z.infer<typeof createUserSchema>;
@@ -37,9 +38,12 @@ export const updateUserSchema = z
     role: z.enum(UserRole).optional(),
     dealerId: z.uuid().nullable().optional(),
   })
-  .refine((input) => Object.values(input).some((value) => value !== undefined), {
-    message: 'Provide at least one field to update',
-  });
+  .refine(
+    (input) => Object.values(input).some((value) => value !== undefined),
+    {
+      message: 'Provide at least one field to update',
+    },
+  );
 
 export type UpdateUserInput = z.infer<typeof updateUserSchema>;
 
@@ -55,3 +59,12 @@ export const listUsersQuerySchema = pageQuerySchema.extend({
 });
 
 export type ListUsersQuery = z.infer<typeof listUsersQuerySchema>;
+
+/** GET /users/roles: the GET /users filters except role. They narrow the counts only. */
+export const userRoleCountsQuerySchema = z.strictObject({
+  search: z.string().trim().min(1).max(120).optional(),
+  status: z.enum(UserStatus).optional(),
+  dealerId: z.uuid().optional(),
+});
+
+export type UserRoleCountsQuery = z.infer<typeof userRoleCountsQuerySchema>;

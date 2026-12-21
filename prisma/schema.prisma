@@ -100,14 +100,24 @@ model Dealer {
   purchasingStoppedByUserId String?             @map("purchasing_stopped_by_user_id") @db.Uuid
   purchasingStoppedByName   String?             @map("purchasing_stopped_by_name") @db.VarChar(120)
   purchasingStopReason      String?             @map("purchasing_stop_reason") @db.VarChar(500)
+  /// The Nissan organisation (role) that stopped purchases; null for stops recorded before it was kept.
+  purchasingStoppedByRole   UserRole?           @map("purchasing_stopped_by_role")
+  /// Set while Nissan has suspended the dealership (status SUSPENDED): its users cannot sign in.
+  /// Null on a SUSPENDED dealership suspended before these columns existed.
+  suspendedAt               DateTime?           @map("suspended_at") @db.Timestamptz(3)
+  suspendedByUserId         String?             @map("suspended_by_user_id") @db.Uuid
+  suspendedByName           String?             @map("suspended_by_name") @db.VarChar(120)
+  suspendedByRole           UserRole?           @map("suspended_by_role")
+  suspensionReason          String?             @map("suspension_reason") @db.VarChar(500)
   createdAt                 DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt                 DateTime            @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  users         User[]
-  files         StoredFile[]
-  soldVehicles  Vehicle[]      @relation("SoldToDealer")
-  purchases     Purchase[]
-  notifications Notification[]
+  users            User[]
+  files            StoredFile[]
+  soldVehicles     Vehicle[]               @relation("SoldToDealer")
+  purchases        Purchase[]
+  notifications    Notification[]
+  userRestrictions DealerUserRestriction[]
 
   @@index([status])
   @@map("dealers")
@@ -144,9 +154,39 @@ model User {
   importBatches     VehicleImportBatch[]
   purchases         Purchase[]
   notificationReads NotificationRead[]
+  /// Notifications addressed to this user alone.
+  notifications     Notification[]
+  /// Dealer-user restrictions this (Nissan) user recorded.
+  restrictionsGiven DealerUserRestriction[]
 
   @@index([dealerId])
   @@map("users")
+}
+
+/// Nissan's restriction on one dealer user: they keep portal access but cannot use Buy Now.
+/// Keyed by email, not user id, so removing and re-inviting the same email does not lift it.
+/// Independent of the dealership-wide stop. Lifting deletes the row (the audit log keeps it).
+model DealerUserRestriction {
+  id                 String   @id @default(uuid(7)) @db.Uuid
+  dealerId           String   @map("dealer_id") @db.Uuid
+  /// Trimmed and lower-case, as users.email.
+  email              String   @db.VarChar(254)
+  /// The user's name when restricted (the user may later be removed).
+  userName           String   @map("user_name") @db.VarChar(120)
+  reason             String   @db.VarChar(500)
+  /// NISSAN_FINANCIAL_SERVICES or NISSAN_NZ.
+  restrictedByRole   UserRole @map("restricted_by_role")
+  /// Null once that Nissan user is deleted; the name stays.
+  restrictedByUserId String?  @map("restricted_by_user_id") @db.Uuid
+  restrictedByName   String   @map("restricted_by_name") @db.VarChar(120)
+  restrictedAt       DateTime @default(now()) @map("restricted_at") @db.Timestamptz(3)
+
+  dealer       Dealer @relation(fields: [dealerId], references: [id], onDelete: Cascade)
+  restrictedBy User?  @relation(fields: [restrictedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([dealerId, email])
+  @@index([restrictedByUserId])
+  @@map("dealer_user_restrictions")
 }
 
 /// Legacy: TOTP factors. Unused since sign-in moved to emailed codes; kept until
@@ -682,6 +722,12 @@ enum NotificationType {
   DEALER_REJECTED
   DEALER_PURCHASING_STOPPED
   DEALER_PURCHASING_RESUMED
+  /// One Nissan organisation approved; the other still has to.
+  DEALER_APPROVAL_PROGRESS
+  DEALER_SUSPENDED
+  DEALER_REINSTATED
+  DEALER_USER_RESTRICTED
+  DEALER_USER_RESTRICTION_LIFTED
 }
 
 model Notification {
@@ -693,14 +739,18 @@ model Notification {
   targetRole  UserRole?        @map("target_role")
   /// NULL targets all dealerships matching `targetRole`.
   dealerId    String?          @map("dealer_id") @db.Uuid
+  /// Set for a notification meant for one user only (e.g. their own Buy Now restriction).
+  userId      String?          @map("user_id") @db.Uuid
   linkUrl     String?          @map("link_url") @db.VarChar(255)
   createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
 
   dealer Dealer?            @relation(fields: [dealerId], references: [id], onDelete: Cascade)
+  user   User?              @relation(fields: [userId], references: [id], onDelete: Cascade)
   reads  NotificationRead[]
 
   @@index([createdAt])
   @@index([dealerId])
+  @@index([userId])
   @@map("notifications")
 }
 

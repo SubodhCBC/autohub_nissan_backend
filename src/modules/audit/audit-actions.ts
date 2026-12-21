@@ -43,6 +43,12 @@ export const AuditAction = {
   DealerApproved: 'dealers.approved',
   DealerPurchasingStopped: 'dealers.purchasing_stopped',
   DealerPurchasingResumed: 'dealers.purchasing_resumed',
+  /** Nissan suspended the dealership: its users are signed out and cannot sign in. */
+  DealerSuspended: 'dealers.suspended',
+  DealerReinstated: 'dealers.reinstated',
+  /** Nissan stopped one dealer user (by email) from buying. */
+  DealerUserRestricted: 'dealers.user_restricted',
+  DealerUserRestrictionLifted: 'dealers.user_restriction_lifted',
   DealerReturned: 'dealers.returned',
   DealerRejected: 'dealers.rejected',
   DealerResubmitted: 'dealers.resubmitted',

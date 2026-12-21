@@ -1,7 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { cursorPageArgs, offsetArgs } from '../../common/http/pagination.js';
 import type { Tx } from '../../database/database.service.js';
-import type { Prisma, UserRole, UserStatus } from '../../generated/prisma/client.js';
+import type {
+  Prisma,
+  UserRole,
+  UserStatus,
+} from '../../generated/prisma/client.js';
 import type { DealerPurchasingState } from '../dealers/dealer.response.js';
 import type { ListUsersQuery } from './users.schemas.js';
 
@@ -17,7 +21,47 @@ const publicUserSelect = {
   createdAt: true,
 } satisfies Prisma.UserSelect;
 
-export type UserRecord = Prisma.UserGetPayload<{ select: typeof publicUserSelect }>;
+export type UserRecord = Prisma.UserGetPayload<{
+  select: typeof publicUserSelect;
+}>;
+
+const userDetailSelect = {
+  ...publicUserSelect,
+  dealer: { select: { id: true, legalName: true } },
+} satisfies Prisma.UserSelect;
+
+export type UserDetailRecord = Prisma.UserGetPayload<{
+  select: typeof userDetailSelect;
+}>;
+
+/** The GET /users filters, shared by the list and the role counts. */
+export interface UserFilters {
+  readonly role?: UserRole;
+  readonly status?: UserStatus;
+  readonly dealerId?: string;
+  readonly search?: string;
+}
+
+function userFilterWhere({
+  role,
+  status,
+  dealerId,
+  search,
+}: UserFilters): Prisma.UserWhereInput {
+  return {
+    role,
+    status,
+    dealerId,
+    ...(search
+      ? {
+          OR: [
+            { fullName: { contains: search, mode: 'insensitive' } },
+            { email: { contains: search, mode: 'insensitive' } },
+          ],
+        }
+      : {}),
+  };
+}
 
 /** Everything the sign-in flow needs to decide — including the password hash. */
 const signInSelect = {
@@ -28,7 +72,9 @@ const signInSelect = {
   dealer: { select: { status: true } },
 } satisfies Prisma.UserSelect;
 
-export type UserForSignIn = Prisma.UserGetPayload<{ select: typeof signInSelect }>;
+export type UserForSignIn = Prisma.UserGetPayload<{
+  select: typeof signInSelect;
+}>;
 
 export interface CreateUserData {
   readonly email: string;
@@ -48,32 +94,59 @@ export class UsersRepository {
     return tx.user.findUnique({ where: { id }, select: publicUserSelect });
   }
 
-  async list(tx: Tx, query: ListUsersQuery): Promise<{ rows: UserRecord[]; total?: number }> {
-    const { role, status, dealerId, search, page, cursor, limit } = query;
-    const where: Prisma.UserWhereInput = {
-      role,
-      status,
-      dealerId,
-      ...(search
-        ? {
-            OR: [
-              { fullName: { contains: search, mode: 'insensitive' } },
-              { email: { contains: search, mode: 'insensitive' } },
-            ],
-          }
-        : {}),
-    };
+  /** One user with their dealership's id and name (null for platform roles). */
+  findDetailById(tx: Tx, id: string): Promise<UserDetailRecord | null> {
+    return tx.user.findUnique({ where: { id }, select: userDetailSelect });
+  }
+
+  async list(
+    tx: Tx,
+    query: ListUsersQuery,
+  ): Promise<{ rows: UserRecord[]; total?: number }> {
+    const { page, cursor, limit } = query;
+    const where = userFilterWhere(query);
     if (page !== undefined) {
-      const rows = await tx.user.findMany({ ...offsetArgs({ page, limit }), orderBy: { id: 'desc' }, where, select: publicUserSelect });
+      const rows = await tx.user.findMany({
+        ...offsetArgs({ page, limit }),
+        orderBy: { id: 'desc' },
+        where,
+        select: publicUserSelect,
+      });
       return { rows, total: await tx.user.count({ where }) };
     }
-    return { rows: await tx.user.findMany({ ...cursorPageArgs({ cursor, limit }), where, select: publicUserSelect }) };
+    return {
+      rows: await tx.user.findMany({
+        ...cursorPageArgs({ cursor, limit }),
+        where,
+        select: publicUserSelect,
+      }),
+    };
+  }
+
+  /** Users per role for the GET /users filters (role excluded). Roles with no users are absent. */
+  async countByRole(
+    tx: Tx,
+    filters: UserFilters,
+  ): Promise<Map<UserRole, number>> {
+    const groups = await tx.user.groupBy({
+      by: ['role'],
+      where: userFilterWhere(filters),
+      _count: { _all: true },
+    });
+    return new Map(groups.map((group) => [group.role, group._count._all]));
   }
 
   /** Active platform administrators, for security notifications. */
-  async activeAdminEmails(tx: Tx, exceptUserIds: readonly string[]): Promise<string[]> {
+  async activeAdminEmails(
+    tx: Tx,
+    exceptUserIds: readonly string[],
+  ): Promise<string[]> {
     const admins = await tx.user.findMany({
-      where: { role: 'AUTOHUB_ADMIN', status: 'ACTIVE', id: { notIn: [...exceptUserIds] } },
+      where: {
+        role: 'AUTOHUB_ADMIN',
+        status: 'ACTIVE',
+        id: { notIn: [...exceptUserIds] },
+      },
       select: { email: true },
     });
     return admins.map((admin) => admin.email);
@@ -89,7 +162,11 @@ export class UsersRepository {
   update(
     tx: Tx,
     id: string,
-    data: { readonly fullName?: string; readonly role?: UserRole; readonly dealerId?: string | null },
+    data: {
+      readonly fullName?: string;
+      readonly role?: UserRole;
+      readonly dealerId?: string | null;
+    },
   ): Promise<UserRecord> {
     return tx.user.update({ where: { id }, data, select: publicUserSelect });
   }
@@ -98,11 +175,22 @@ export class UsersRepository {
   async historyCounts(
     tx: Tx,
     id: string,
-  ): Promise<{ purchases: number; files: number; photoQueueEntries: number; photoUploadLogs: number }> {
-    const purchases = await tx.purchase.count({ where: { purchasedByUserId: id } });
+  ): Promise<{
+    purchases: number;
+    files: number;
+    photoQueueEntries: number;
+    photoUploadLogs: number;
+  }> {
+    const purchases = await tx.purchase.count({
+      where: { purchasedByUserId: id },
+    });
     const files = await tx.storedFile.count({ where: { ownerUserId: id } });
-    const photoQueueEntries = await tx.vehiclePhotoQueueEntry.count({ where: { savedByUserId: id } });
-    const photoUploadLogs = await tx.vehiclePhotoUploadLog.count({ where: { uploadedByUserId: id } });
+    const photoQueueEntries = await tx.vehiclePhotoQueueEntry.count({
+      where: { savedByUserId: id },
+    });
+    const photoUploadLogs = await tx.vehiclePhotoUploadLog.count({
+      where: { uploadedByUserId: id },
+    });
     return { purchases, files, photoQueueEntries, photoUploadLogs };
   }
 
@@ -113,16 +201,37 @@ export class UsersRepository {
   }
 
   updateStatus(tx: Tx, id: string, status: UserStatus): Promise<UserRecord> {
-    return tx.user.update({ where: { id }, data: { status }, select: publicUserSelect });
+    return tx.user.update({
+      where: { id },
+      data: { status },
+      select: publicUserSelect,
+    });
   }
 
-  /** The caller's dealership columns that decide whether it may buy; null for users without one. */
-  async dealerPurchasingState(tx: Tx, dealerId: string | null): Promise<DealerPurchasingState | null> {
+  /** The dealership's Buy Now state and whether Nissan has restricted this user (by email). */
+  async dealerPurchasingState(
+    tx: Tx,
+    dealerId: string | null,
+    email: string,
+  ): Promise<{
+    readonly dealer: DealerPurchasingState;
+    readonly userRestricted: boolean;
+  } | null> {
     if (!dealerId) return null;
-    return tx.dealer.findUnique({
+    const dealer = await tx.dealer.findUnique({
       where: { id: dealerId },
-      select: { status: true, purchasingStoppedAt: true, complianceCentreId: true },
+      select: {
+        status: true,
+        purchasingStoppedAt: true,
+        complianceCentreId: true,
+      },
     });
+    if (!dealer) return null;
+    const restriction = await tx.dealerUserRestriction.findUnique({
+      where: { dealerId_email: { dealerId, email } },
+      select: { id: true },
+    });
+    return { dealer, userRestricted: restriction !== null };
   }
 
   async deletePendingUser(tx: Tx, id: string): Promise<number> {
@@ -133,7 +242,10 @@ export class UsersRepository {
   }
 
   async userIdsForDealer(tx: Tx, dealerId: string): Promise<string[]> {
-    const rows = await tx.user.findMany({ where: { dealerId }, select: { id: true } });
+    const rows = await tx.user.findMany({
+      where: { dealerId },
+      select: { id: true },
+    });
     return rows.map((row) => row.id);
   }
 
@@ -152,7 +264,10 @@ export class UsersRepository {
    * lockout state. Concurrent sign-in attempts on one account queue here, so
    * each decides on the state the previous one committed.
    */
-  async lockForSignIn(tx: Tx, id: string): Promise<{ lockedUntil: Date | null } | null> {
+  async lockForSignIn(
+    tx: Tx,
+    id: string,
+  ): Promise<{ lockedUntil: Date | null } | null> {
     const [row] = await tx.$queryRaw<{ locked_until: Date | null }[]>`
       SELECT "locked_until" FROM "users" WHERE "id" = ${id}::uuid FOR UPDATE`;
     return row ? { lockedUntil: row.locked_until } : null;
@@ -169,7 +284,10 @@ export class UsersRepository {
   }
 
   async lockUntil(tx: Tx, id: string, until: Date): Promise<void> {
-    await tx.user.update({ where: { id }, data: { lockedUntil: until, failedLoginCount: 0 } });
+    await tx.user.update({
+      where: { id },
+      data: { lockedUntil: until, failedLoginCount: 0 },
+    });
   }
 
   async recordSuccessfulSignIn(tx: Tx, id: string): Promise<void> {
@@ -181,7 +299,10 @@ export class UsersRepository {
 
   /** Sets a new password; activates an invited account; clears any lockout. */
   async setPassword(tx: Tx, id: string, passwordHash: string): Promise<void> {
-    const user = await tx.user.findUniqueOrThrow({ where: { id }, select: { status: true } });
+    const user = await tx.user.findUniqueOrThrow({
+      where: { id },
+      select: { status: true },
+    });
     await tx.user.update({
       where: { id },
       data: {
@@ -189,13 +310,19 @@ export class UsersRepository {
         passwordChangedAt: new Date(),
         failedLoginCount: 0,
         lockedUntil: null,
-        ...(user.status === 'PENDING_ACTIVATION' ? { status: 'ACTIVE' as const } : {}),
+        ...(user.status === 'PENDING_ACTIVATION'
+          ? { status: 'ACTIVE' as const }
+          : {}),
       },
     });
   }
 
   /** Upgrades a hash produced with older argon2 parameters. */
-  async rehashPassword(tx: Tx, id: string, passwordHash: string): Promise<void> {
+  async rehashPassword(
+    tx: Tx,
+    id: string,
+    passwordHash: string,
+  ): Promise<void> {
     await tx.user.update({ where: { id }, data: { passwordHash } });
   }
 }

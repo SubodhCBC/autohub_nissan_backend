@@ -2,6 +2,7 @@ import { Injectable, type OnModuleInit } from '@nestjs/common';
 import { RequestContext } from '../../common/context/request-context.js';
 import { DatabaseService, type Tx } from '../../database/database.service.js';
 import { AuditAction } from '../audit/audit-actions.js';
+import { changesMetadata, deepChanges } from '../audit/audit-changes.js';
 import { AuditService } from '../audit/audit.service.js';
 import { DEFAULT_PROGRAMME_SETTINGS } from '../pricing/pricing.defaults.js';
 import { SettingsRepository, type ProgrammeSettingsRecord } from './settings.repository.js';
@@ -51,6 +52,7 @@ export class SettingsService implements OnModuleInit {
     const principal = this.requirePrincipal();
     const updated = await this.db.asCurrentUser(async (tx) => {
       await this.repo.ensureSeeded(tx);
+      const before = await this.repo.findCurrent(tx);
       const next = await this.repo.update(tx, input, principal.userId);
       const updatedSections = Object.entries(input)
         .filter(([, value]) => value !== undefined)
@@ -59,7 +61,12 @@ export class SettingsService implements OnModuleInit {
         action: AuditAction.SettingsUpdated,
         outcome: 'SUCCESS',
         target: { type: 'programme_settings', id: '1' },
-        metadata: { updatedSections, termsVersion: next.termsVersion, listingHours: next.listingHours },
+        metadata: {
+          updatedSections,
+          termsVersion: next.termsVersion,
+          listingHours: next.listingHours,
+          ...changesMetadata(settingsChanges(before, next)),
+        },
       });
       return next;
     });
@@ -77,6 +84,7 @@ export class SettingsService implements OnModuleInit {
       await this.repo.ensureSeeded(tx);
       const { pricing, componentC, listingHours, termsVersion } = DEFAULT_PROGRAMME_SETTINGS;
       const defaults = updateSettingsSchema.parse({ pricing, componentC, listingHours, termsVersion });
+      const before = await this.repo.findCurrent(tx);
       const next = await this.repo.update(tx, defaults, principal.userId);
       await this.audit.record(tx, {
         action: AuditAction.SettingsReset,
@@ -87,6 +95,7 @@ export class SettingsService implements OnModuleInit {
           keptSections: ['email'],
           termsVersion: next.termsVersion,
           listingHours: next.listingHours,
+          ...changesMetadata(settingsChanges(before, next)),
         },
       });
       return next;
@@ -105,4 +114,12 @@ export class SettingsService implements OnModuleInit {
     if (!principal) throw new Error('SettingsService requires an authenticated principal');
     return principal;
   }
+}
+
+/** Setting-by-setting changes; `updatedAt` is bookkeeping, not a setting. */
+function settingsChanges(before: ProgrammeSettingsRecord | null, after: ProgrammeSettingsRecord) {
+  if (!before) return [];
+  const { updatedAt: _before, ...from } = before;
+  const { updatedAt: _after, ...to } = after;
+  return deepChanges(from, to);
 }

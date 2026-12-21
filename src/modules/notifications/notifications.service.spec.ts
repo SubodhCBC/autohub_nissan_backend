@@ -45,19 +45,21 @@ describe('NotificationsService & role filtering', () => {
   };
 
   it('builds role-specific visibility filters', () => {
+    const ownUser = (userId: string) => ({ OR: [{ userId: null }, { userId }] });
     expect(visibleNotificationWhere(dealerPrincipal)).toEqual({
       AND: [
         { OR: [{ targetRole: null }, { targetRole: 'DEALER' }] },
         { OR: [{ dealerId: null }, { dealerId }] },
+        ownUser(dealerPrincipal.userId),
       ],
     });
 
     expect(visibleNotificationWhere(nissanPrincipal)).toEqual({
-      OR: [{ targetRole: null }, { targetRole: 'NISSAN_FINANCIAL_SERVICES' }],
+      AND: [{ OR: [{ targetRole: null }, { targetRole: 'NISSAN_FINANCIAL_SERVICES' }] }, ownUser('nfs-1')],
     });
 
     expect(visibleNotificationWhere(adminPrincipal)).toEqual({
-      OR: [{ targetRole: null }, { targetRole: 'AUTOHUB_ADMIN' }],
+      AND: [{ OR: [{ targetRole: null }, { targetRole: 'AUTOHUB_ADMIN' }] }, ownUser('admin-1')],
     });
   });
 
@@ -69,6 +71,7 @@ describe('NotificationsService & role filtering', () => {
       description: 'Confirmed',
       targetRole: 'DEALER',
       dealerId,
+      userId: null,
       linkUrl: '/purchases/p1',
       createdAt: now,
       reads: [],
@@ -80,6 +83,7 @@ describe('NotificationsService & role filtering', () => {
       description: '3 vehicles added',
       targetRole: 'DEALER',
       dealerId: null,
+      userId: null,
       linkUrl: '/dealer/stocks',
       createdAt: now,
       reads: [{ readAt: now }],
